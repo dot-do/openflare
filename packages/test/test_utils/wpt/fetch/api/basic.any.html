@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Fetch API Basic Tests</title>
+</head>
+<body>
+  <script src="/resources/testharness.js"></script>
+  <script src="/resources/testharnessreport.js"></script>
+  <script>
+    test(() => {
+      assert_true(typeof fetch === 'function');
+    }, "fetch is a function");
+
+    test(() => {
+      assert_true(typeof Request === 'function');
+    }, "Request is a constructor");
+  </script>
+</body>
+</html>

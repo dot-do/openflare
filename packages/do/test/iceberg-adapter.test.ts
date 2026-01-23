@@ -17,6 +17,7 @@ import {
   type IcebergStateSnapshot,
   type SqliteConnection,
 } from '../src/iceberg/index.js';
+import { createMockSql } from './utils/index.js';
 
 describe('IcebergAdapter', () => {
   let adapter: IcebergAdapter;
@@ -528,48 +529,6 @@ describe('IcebergAdapter Configuration', () => {
 // ============================================================================
 
 describe('IcebergStateAdapter', () => {
-  // Mock SQLite connection
-  function createMockSql(tables: Record<string, unknown[]> = {}): SqliteConnection {
-    const mockTables = { ...tables };
-    return {
-      exec(query: string, ...params: unknown[]) {
-        // Handle SELECT queries
-        if (query.startsWith('SELECT')) {
-          const match = query.match(/FROM\s+(\w+)/i);
-          const tableName = match?.[1] || '';
-          return { toArray: () => mockTables[tableName] || [] };
-        }
-        // Handle DELETE queries
-        if (query.startsWith('DELETE')) {
-          const match = query.match(/FROM\s+(\w+)/i);
-          const tableName = match?.[1] || '';
-          mockTables[tableName] = [];
-          return { toArray: () => [] };
-        }
-        // Handle INSERT queries
-        if (query.startsWith('INSERT')) {
-          const match = query.match(/INTO\s+(\w+)/i);
-          const tableName = match?.[1] || '';
-          if (!mockTables[tableName]) mockTables[tableName] = [];
-          // Extract column names and create object from params
-          const columnsMatch = query.match(/\(([^)]+)\)\s+VALUES/i);
-          if (columnsMatch) {
-            const columns = columnsMatch[1].split(',').map(c => c.trim());
-            const row: Record<string, unknown> = {};
-            columns.forEach((col, i) => { row[col] = params[i]; });
-            mockTables[tableName].push(row);
-          }
-          return { toArray: () => [] };
-        }
-        // Handle transaction commands
-        if (query === 'BEGIN TRANSACTION' || query === 'COMMIT' || query === 'ROLLBACK') {
-          return { toArray: () => [] };
-        }
-        return { toArray: () => [] };
-      }
-    };
-  }
-
   describe('constructor', () => {
     it('should create adapter with default options', () => {
       const sql = createMockSql();

@@ -1,100 +1,229 @@
 # =============================================================================
-# dotdo - Docker Ignore File
-# Reduce build context size and protect sensitive files
+# openflare - Docker Ignore File
+# Optimized to reduce build context size and protect sensitive files
+# =============================================================================
+#
+# Build context reduction checklist:
+# - Version control: .git, .gitignore
+# - Dependencies: node_modules (rebuilt in container)
+# - Build artifacts: dist, *.tsbuildinfo (rebuilt in container)
+# - Tests: coverage, test files, __tests__
+# - Development: IDE configs, logs, temp files
+# - Deployment: Other deployment configs (avoid recursion)
+# - Secrets: credentials, .env files
 # =============================================================================
 
-# Git
+# -----------------------------------------------------------------------------
+# Version Control
+# -----------------------------------------------------------------------------
 .git
 .gitignore
 .gitmodules
+.gitattributes
 
-# Dependencies - rebuilt in container
+# -----------------------------------------------------------------------------
+# Dependencies (rebuilt in container for platform compatibility)
+# -----------------------------------------------------------------------------
 node_modules
-packages/*/node_modules
 **/node_modules
+.pnpm-store
+.npm
+.yarn
 
-# Build outputs - rebuilt in container
+# -----------------------------------------------------------------------------
+# Build Outputs (rebuilt in container)
+# -----------------------------------------------------------------------------
 dist
 build
+out
+.next
+.nuxt
 *.tsbuildinfo
+tsconfig.tsbuildinfo
 
-# Development files
-*.log
-*.local
-.env
-.env.*
-!.env.example
-
-# IDE and editor
+# -----------------------------------------------------------------------------
+# Development & IDE
+# -----------------------------------------------------------------------------
 .idea
 .vscode
 *.swp
 *.swo
 *~
+.editorconfig
 
-# OS files
-.DS_Store
-Thumbs.db
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
 
-# Test files
+# Local environment files (secrets!)
+.env
+.env.*
+!.env.example
+.envrc
+
+# -----------------------------------------------------------------------------
+# Testing (not needed in production)
+# -----------------------------------------------------------------------------
 coverage
 .nyc_output
 *.test.ts
 *.spec.ts
+*.test.js
+*.spec.js
 __tests__
+__mocks__
 tests
-**/*.test.ts
-**/*.spec.ts
+test
+vitest.config.*
+jest.config.*
+playwright.config.*
+playwright-report
+test-results
+.vitest
 
-# Documentation (not needed at runtime)
+# -----------------------------------------------------------------------------
+# Documentation (reduce image size)
+# -----------------------------------------------------------------------------
 docs
+documentation
 *.md
 !README.md
-LICENSE
+CHANGELOG*
+LICENSE*
+CONTRIBUTING*
+CODE_OF_CONDUCT*
 
-# CI/CD
+# -----------------------------------------------------------------------------
+# OS Files
+# -----------------------------------------------------------------------------
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# -----------------------------------------------------------------------------
+# CI/CD (not needed at runtime)
+# -----------------------------------------------------------------------------
 .github
 .gitlab-ci.yml
+.gitlab
 .circleci
+.travis.yml
+azure-pipelines.yml
+Jenkinsfile
+.buildkite
 
-# Deployment configs (avoid recursion)
-deploy/docker
-deploy/helm
-deploy/fly
-deploy/aws
-deploy/gcp
-deploy/azure
+# -----------------------------------------------------------------------------
+# Deployment Configs (avoid recursion & reduce context)
+# -----------------------------------------------------------------------------
+deploy
+!deploy/docker/Dockerfile
+!deploy/docker/Dockerfile.dev
+Dockerfile*
+docker-compose*
+!Dockerfile
 
-# Beads issue tracker
+# Kubernetes/Helm
+*.yaml
+*.yml
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+charts
+helm
+
+# Cloud platform configs
+fly.toml
+render.yaml
+railway.json
+vercel.json
+netlify.toml
+.vercel
+.netlify
+
+# Terraform/Infrastructure
+*.tf
+*.tfvars
+*.tfstate*
+
+# -----------------------------------------------------------------------------
+# Package Manager & Release
+# -----------------------------------------------------------------------------
+package-lock.json
+yarn.lock
+.changeset
+.release-please-manifest.json
+release-please-config.json
+
+# -----------------------------------------------------------------------------
+# Project Management & Tracking
+# -----------------------------------------------------------------------------
 .beads
+.todo
+TODO*
+ROADMAP*
 
-# Temporary and cache files
+# -----------------------------------------------------------------------------
+# Cache & Temporary Files
+# -----------------------------------------------------------------------------
 tmp
 temp
 .cache
 .turbo
 .wrangler
+.parcel-cache
+.rollup.cache
+.webpack
 
 # Type test files
 types/tests
 
-# Examples
+# Examples (reduce context)
 examples
+demos
+samples
 
-# Playwright
-playwright-report
-test-results
+# Benchmarks
+benchmarks
+*.bench.*
 
-# Package manager locks (use only pnpm)
-package-lock.json
-yarn.lock
-
-# Changesets
-.changeset
-
-# Secrets and credentials
+# -----------------------------------------------------------------------------
+# Secrets & Credentials (CRITICAL - never include in image)
+# -----------------------------------------------------------------------------
 *.pem
 *.key
 *.crt
+*.p12
+*.pfx
 credentials.json
 secrets.json
+service-account*.json
+*.credentials
+.secrets
+.aws
+.gcp
+
+# SSH keys
+id_rsa*
+id_ed25519*
+id_ecdsa*
+*.pub
+
+# -----------------------------------------------------------------------------
+# Miscellaneous
+# -----------------------------------------------------------------------------
+Makefile
+makefile
+*.sh
+!entrypoint.sh
+scripts
+*.bak
+*.backup
+*.orig

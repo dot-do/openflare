@@ -21,13 +21,22 @@
     "./fencing": {
       "types": "./dist/fencing/index.d.ts",
       "import": "./dist/fencing/index.js"
+    },
+    "./errors": {
+      "types": "./dist/errors/index.d.ts",
+      "import": "./dist/errors/index.js"
+    },
+    "./wal": {
+      "types": "./dist/wal/index.d.ts",
+      "import": "./dist/wal/index.js"
     }
   },
   "files": ["dist", "README.md"],
   "scripts": {
     "build": "tsc",
     "test": "vitest run",
-    "dev": "tsc --watch"
+    "dev": "tsc --watch",
+    "prepublishOnly": "npm run build"
   },
   "keywords": ["cloudflare", "workers", "durable-objects", "openflare", "do", "portable"],
   "license": "MIT",
@@ -37,7 +46,7 @@
     "directory": "packages/do"
   },
   "dependencies": {
-    "@dotdo/dosql": "file:../../../sql/packages/dosql"
+    "@openflare/errors": "workspace:*"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250121.0",

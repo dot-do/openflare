@@ -1,0 +1,59 @@
+{
+  "name": "@openflare/tunnel",
+  "version": "0.1.0-alpha.1",
+  "description": "Tunnel integrations for OpenFlare - cloudflared, ngrok, and tailscale support",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./cloudflared": {
+      "types": "./dist/cloudflared.d.ts",
+      "import": "./dist/cloudflared.js"
+    },
+    "./ngrok": {
+      "types": "./dist/ngrok.d.ts",
+      "import": "./dist/ngrok.js"
+    },
+    "./tailscale": {
+      "types": "./dist/tailscale.d.ts",
+      "import": "./dist/tailscale.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "dev": "tsc --watch",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "cloudflare",
+    "workers",
+    "tunnel",
+    "cloudflared",
+    "ngrok",
+    "tailscale",
+    "openflare"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/openflare/openflare",
+    "directory": "packages/tunnel"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.0.0"
+  },
+  "dependencies": {
+    "@openflare/errors": "workspace:*"
+  }
+}

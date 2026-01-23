@@ -1,0 +1,108 @@
+{{- if include "openflare.createRbac" . }}
+# =============================================================================
+# RBAC - Role-Based Access Control for OpenFlare
+# =============================================================================
+# Implements least-privilege access:
+# - ServiceAccount: Identity for OpenFlare pods
+# - Role: Namespace-scoped permissions
+# - RoleBinding: Binds Role to ServiceAccount
+# =============================================================================
+
+---
+# -----------------------------------------------------------------------------
+# ServiceAccount - Pod identity
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "openflare.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openflare.labels" . | nindent 4 }}
+  {{- with .Values.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
+
+---
+# -----------------------------------------------------------------------------
+# Role - Namespace-scoped permissions
+# -----------------------------------------------------------------------------
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "openflare.roleName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openflare.labels" . | nindent 4 }}
+rules:
+  # Allow reading ConfigMaps for configuration
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+    resourceNames:
+      - {{ include "openflare.configMapName" . }}
+
+  # Allow reading Secrets for credentials
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+    resourceNames:
+      - {{ include "openflare.secretName" . }}
+
+  # Allow reading own pod information (for leader election, peer discovery)
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+
+  # Allow reading endpoints for service discovery
+  - apiGroups: [""]
+    resources: ["endpoints"]
+    verbs: ["get", "list", "watch"]
+
+  # Allow reading services for service discovery
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch"]
+
+  {{- if .Values.rbac.leaderElection.enabled }}
+  # Leader election support (using ConfigMaps or Leases)
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    resourceNames:
+      - {{ include "openflare.fullname" . }}-leader-election
+
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    resourceNames:
+      - {{ include "openflare.fullname" . }}-leader-election
+  {{- end }}
+
+  {{- with .Values.rbac.additionalRules }}
+  # Additional custom rules
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+
+---
+# -----------------------------------------------------------------------------
+# RoleBinding - Bind Role to ServiceAccount
+# -----------------------------------------------------------------------------
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "openflare.roleBindingName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openflare.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "openflare.roleName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "openflare.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

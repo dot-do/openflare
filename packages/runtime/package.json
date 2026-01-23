@@ -1,0 +1,60 @@
+{
+  "name": "@openflare/runtime",
+  "version": "0.1.0-alpha.1",
+  "description": "OpenFlare unified runtime - run Durable Objects on any infrastructure",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "dev": "tsc --watch",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "cloudflare",
+    "workers",
+    "durable-objects",
+    "openflare",
+    "runtime",
+    "portable"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/openflare/openflare",
+    "directory": "packages/runtime"
+  },
+  "dependencies": {
+    "@openflare/api": "workspace:*",
+    "@openflare/do": "workspace:*",
+    "zod": "^3.24.1",
+    "@openflare/errors": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250121.0",
+    "@types/node": "^22.0.0",
+    "miniflare": "^4.20260120.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.0.0"
+  },
+  "peerDependencies": {
+    "@cloudflare/workers-types": "^4.0.0",
+    "miniflare": "^3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "miniflare": {
+      "optional": true
+    }
+  }
+}

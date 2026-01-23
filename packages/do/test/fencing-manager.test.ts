@@ -8,6 +8,7 @@
 
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { FencingManager, type FencingToken, type FencingConfig } from '../src/fencing/index.js';
+import { createMockLockService } from './utils/index.js';
 
 describe('FencingManager', () => {
   let manager: FencingManager;
@@ -876,12 +877,10 @@ describe('FencingManager with Distributed Lock Service', () => {
   });
 
   it('should use distributed lock service when provided', async () => {
-    const mockLockService = {
-      tryAcquireLock: vi.fn().mockResolvedValue(42), // Returns epoch
-      releaseLock: vi.fn().mockResolvedValue(true),
-      getCurrentHolder: vi.fn().mockReturnValue(null),
-      getFencingToken: vi.fn().mockReturnValue(42),
-    };
+    const mockLockService = createMockLockService({
+      tryAcquireLockResult: 42,
+      fencingToken: 42,
+    });
 
     const manager = new FencingManager({
       ...config,
@@ -896,12 +895,10 @@ describe('FencingManager with Distributed Lock Service', () => {
   });
 
   it('should throw LockContentionError when distributed lock fails', async () => {
-    const mockLockService = {
-      tryAcquireLock: vi.fn().mockResolvedValue(null),
-      releaseLock: vi.fn().mockResolvedValue(true),
-      getCurrentHolder: vi.fn().mockReturnValue('other-holder'),
-      getFencingToken: vi.fn().mockReturnValue(1),
-    };
+    const mockLockService = createMockLockService({
+      tryAcquireLockResult: null,
+      currentHolder: 'other-holder',
+    });
 
     const manager = new FencingManager({
       ...config,
@@ -913,12 +910,7 @@ describe('FencingManager with Distributed Lock Service', () => {
   });
 
   it('should call releaseLock on release', async () => {
-    const mockLockService = {
-      tryAcquireLock: vi.fn().mockResolvedValue(1),
-      releaseLock: vi.fn().mockResolvedValue(true),
-      getCurrentHolder: vi.fn().mockReturnValue(null),
-      getFencingToken: vi.fn().mockReturnValue(1),
-    };
+    const mockLockService = createMockLockService();
 
     const manager = new FencingManager({
       ...config,

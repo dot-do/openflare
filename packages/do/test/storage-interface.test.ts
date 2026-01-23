@@ -17,24 +17,7 @@ import type {
   DurableObjectTransaction,
   SqlStorage,
 } from '@cloudflare/workers-types';
-
-// Mock IcebergAdapter
-function createMockIcebergAdapter(): IcebergAdapter {
-  return {
-    getLatestSnapshot: vi.fn().mockResolvedValue(null),
-    getSnapshot: vi.fn().mockResolvedValue(null),
-    listSnapshots: vi.fn().mockResolvedValue([]),
-    createSnapshot: vi.fn().mockResolvedValue({
-      sequenceNumber: 1,
-      snapshotId: 'test-snapshot-id',
-      timestamp: new Date(),
-      manifests: [],
-      summary: { operation: 'append', addedDataFiles: 0, addedRecords: 0 },
-    }),
-    loadSnapshotData: vi.fn().mockResolvedValue(new Uint8Array()),
-    pruneSnapshots: vi.fn().mockResolvedValue(0),
-  } as unknown as IcebergAdapter;
-}
+import { createMockIcebergAdapter } from './utils/index.js';
 
 describe('DurableObjectStorage Interface Compliance', () => {
   let storage: DurableObjectStorage;

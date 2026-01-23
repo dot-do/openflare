@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Fetch Headers Tests</title>
+</head>
+<body>
+  <script src="/resources/testharness.js"></script>
+  <script src="headers-helper.js"></script>
+  <script>
+    test(() => {
+      const headers = new Headers();
+      headers.set('Content-Type', 'application/json');
+      assert_equals(headers.get('Content-Type'), 'application/json');
+    }, "Headers.set and Headers.get");
+  </script>
+</body>
+</html>

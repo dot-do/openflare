@@ -18,6 +18,8 @@
  * @module @openflare/do/fencing
  */
 
+import { OpenFlareError, type OpenFlareErrorOptions } from '@openflare/errors';
+
 // ============================================================================
 // Error Types
 // ============================================================================
@@ -25,14 +27,10 @@
 /**
  * Base error class for fencing-related errors
  */
-export class FencingError extends Error {
-  /** Error code for programmatic handling */
-  readonly code: string;
-
-  constructor(message: string, code: string) {
-    super(message);
+export class FencingError extends OpenFlareError {
+  constructor(message: string, code: string, options?: OpenFlareErrorOptions) {
+    super(message, code, options);
     this.name = 'FencingError';
-    this.code = code;
   }
 }
 
@@ -43,8 +41,14 @@ export class LockContentionError extends FencingError {
   /** Instance ID that currently holds the lock */
   readonly holderId: string;
 
-  constructor(holderId: string) {
-    super(`Lock held by another instance: ${holderId}`, 'LOCK_CONTENTION');
+  constructor(holderId: string, options?: OpenFlareErrorOptions) {
+    super(`Lock held by another instance: ${holderId}`, 'FENCING_LOCK_CONTENTION', {
+      ...options,
+      details: {
+        holderId,
+        ...options?.details,
+      },
+    });
     this.name = 'LockContentionError';
     this.holderId = holderId;
   }
@@ -54,8 +58,8 @@ export class LockContentionError extends FencingError {
  * Error thrown when a token operation fails
  */
 export class TokenError extends FencingError {
-  constructor(message: string) {
-    super(message, 'TOKEN_ERROR');
+  constructor(message: string, options?: OpenFlareErrorOptions) {
+    super(message, 'FENCING_TOKEN_ERROR', options);
     this.name = 'TokenError';
   }
 }
@@ -64,8 +68,8 @@ export class TokenError extends FencingError {
  * Error thrown when network connectivity fails
  */
 export class NetworkError extends FencingError {
-  constructor(message: string) {
-    super(message, 'NETWORK_ERROR');
+  constructor(message: string, options?: OpenFlareErrorOptions) {
+    super(message, 'FENCING_NETWORK_ERROR', options);
     this.name = 'NetworkError';
   }
 }
@@ -74,8 +78,8 @@ export class NetworkError extends FencingError {
  * Error thrown when authentication fails
  */
 export class AuthenticationError extends FencingError {
-  constructor(message: string) {
-    super(message, 'AUTH_ERROR');
+  constructor(message: string, options?: OpenFlareErrorOptions) {
+    super(message, 'FENCING_AUTH_ERROR', options);
     this.name = 'AuthenticationError';
   }
 }
@@ -89,8 +93,15 @@ export class StaleLeaderError extends FencingError {
   /** The current valid epoch */
   readonly currentEpoch: number;
 
-  constructor(currentLeaderId: string, currentEpoch: number) {
-    super(`Stale leader detected: current leader is ${currentLeaderId} at epoch ${currentEpoch}`, 'STALE_LEADER');
+  constructor(currentLeaderId: string, currentEpoch: number, options?: OpenFlareErrorOptions) {
+    super(`Stale leader detected: current leader is ${currentLeaderId} at epoch ${currentEpoch}`, 'FENCING_STALE_LEADER', {
+      ...options,
+      details: {
+        currentLeaderId,
+        currentEpoch,
+        ...options?.details,
+      },
+    });
     this.name = 'StaleLeaderError';
     this.currentLeaderId = currentLeaderId;
     this.currentEpoch = currentEpoch;
@@ -101,9 +112,19 @@ export class StaleLeaderError extends FencingError {
  * Error thrown when quorum cannot be achieved
  */
 export class QuorumError extends FencingError {
-  constructor(message: string) {
-    super(message, 'QUORUM_ERROR');
+  constructor(message: string, options?: OpenFlareErrorOptions) {
+    super(message, 'FENCING_QUORUM_ERROR', options);
     this.name = 'QuorumError';
+  }
+}
+
+/**
+ * Error thrown when configuration validation fails
+ */
+export class ValidationError extends FencingError {
+  constructor(message: string, options?: OpenFlareErrorOptions) {
+    super(message, 'FENCING_VALIDATION_ERROR', options);
+    this.name = 'ValidationError';
   }
 }
 
@@ -251,6 +272,26 @@ export interface LeaseConfig {
 }
 
 /**
+ * Logger interface for fencing operations
+ */
+export interface FencingLogger {
+  debug(message: string, data?: Record<string, unknown>): void;
+  info(message: string, data?: Record<string, unknown>): void;
+  warn(message: string, data?: Record<string, unknown>): void;
+  error(message: string, data?: Record<string, unknown>): void;
+}
+
+/**
+ * Default logger that outputs structured JSON to console
+ */
+const defaultFencingLogger: FencingLogger = {
+  debug: (message, data) => console.log(JSON.stringify({ timestamp: new Date().toISOString(), level: 'debug', service: 'openflare-fencing', message, ...data })),
+  info: (message, data) => console.log(JSON.stringify({ timestamp: new Date().toISOString(), level: 'info', service: 'openflare-fencing', message, ...data })),
+  warn: (message, data) => console.log(JSON.stringify({ timestamp: new Date().toISOString(), level: 'warn', service: 'openflare-fencing', message, ...data })),
+  error: (message, data) => console.log(JSON.stringify({ timestamp: new Date().toISOString(), level: 'error', service: 'openflare-fencing', message, ...data })),
+};
+
+/**
  * Configuration for the FencingManager
  */
 export interface FencingConfig {
@@ -289,6 +330,9 @@ export interface FencingConfig {
 
   /** Lease configuration for automatic renewal */
   leaseConfig?: LeaseConfig;
+
+  /** Logger for fencing operations. Uses structured JSON logging by default. */
+  logger?: FencingLogger;
 }
 
 // ============================================================================
@@ -460,11 +504,13 @@ export class FencingManager {
   private readonly _distributedLockService?: DistributedLockService;
   private readonly _quorumCallback?: QuorumCallback;
   private readonly _leaseConfig?: LeaseConfig;
+  private readonly _logger: FencingLogger;
   private readonly _renewalTimers: Map<string, ReturnType<typeof setInterval>> = new Map();
 
   /**
    * Create a new FencingManager
    * @param config - Configuration options
+   * @throws {ValidationError} If any timeout configuration values are invalid
    */
   constructor(config: FencingConfig) {
     this._config = config;
@@ -476,6 +522,77 @@ export class FencingManager {
     this._distributedLockService = config.distributedLockService;
     this._quorumCallback = config.quorumCallback;
     this._leaseConfig = config.leaseConfig;
+    this._logger = config.logger ?? defaultFencingLogger;
+
+    // Validate timeout configuration values
+    this.validateTimeoutConfig();
+  }
+
+  /**
+   * Validate timeout configuration values
+   * @throws {ValidationError} If any timeout values are invalid
+   * @internal
+   */
+  private validateTimeoutConfig(): void {
+    const MAX_LOCK_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+    // Validate lockDurationMs
+    if (this._config.lockDurationMs !== undefined) {
+      if (typeof this._config.lockDurationMs !== 'number' || Number.isNaN(this._config.lockDurationMs)) {
+        throw new ValidationError('Invalid lockDurationMs: must be a valid number');
+      }
+      if (!Number.isFinite(this._config.lockDurationMs)) {
+        throw new ValidationError('Invalid lockDurationMs: must be finite');
+      }
+      if (this._config.lockDurationMs <= 0) {
+        throw new ValidationError('Invalid lockDurationMs: must be positive');
+      }
+      if (this._config.lockDurationMs > MAX_LOCK_DURATION_MS) {
+        throw new ValidationError('Invalid lockDurationMs: exceeds maximum of 24 hours');
+      }
+    }
+
+    // Validate retryDelayMs
+    if (this._config.retryDelayMs !== undefined) {
+      if (typeof this._config.retryDelayMs !== 'number' || Number.isNaN(this._config.retryDelayMs)) {
+        throw new ValidationError('Invalid retryDelayMs: must be a valid number');
+      }
+      if (!Number.isFinite(this._config.retryDelayMs)) {
+        throw new ValidationError('Invalid retryDelayMs: must be positive');
+      }
+      if (this._config.retryDelayMs <= 0) {
+        throw new ValidationError('Invalid retryDelayMs: must be positive');
+      }
+    }
+
+    // Validate maxRetries
+    if (this._config.maxRetries !== undefined) {
+      if (typeof this._config.maxRetries !== 'number' || Number.isNaN(this._config.maxRetries)) {
+        throw new ValidationError('Invalid maxRetries: must be a valid number');
+      }
+      if (!Number.isInteger(this._config.maxRetries)) {
+        throw new ValidationError('Invalid maxRetries: must be an integer');
+      }
+      if (this._config.maxRetries < 0) {
+        throw new ValidationError('Invalid maxRetries: must be non-negative');
+      }
+      if (!Number.isSafeInteger(this._config.maxRetries)) {
+        throw new ValidationError('Invalid maxRetries: must be a safe integer');
+      }
+    }
+
+    // Validate leaseConfig.renewalIntervalMs
+    if (this._leaseConfig?.renewalIntervalMs !== undefined) {
+      if (typeof this._leaseConfig.renewalIntervalMs !== 'number' || Number.isNaN(this._leaseConfig.renewalIntervalMs)) {
+        throw new ValidationError('Invalid renewalIntervalMs: must be a valid number');
+      }
+      if (this._leaseConfig.renewalIntervalMs <= 0) {
+        throw new ValidationError('Invalid renewalIntervalMs: must be positive');
+      }
+      if (this._leaseConfig.renewalIntervalMs >= this._lockDurationMs) {
+        throw new ValidationError('Invalid lease config: renewalIntervalMs must be less than lockDurationMs');
+      }
+    }
   }
 
   /**
@@ -758,14 +875,23 @@ export class FencingManager {
         if (currentLock.id !== token.id) {
           // Lock taken by someone else, just warn and return
           if (this.isExpired(token)) {
-            console.warn('Releasing expired token - lock may have been taken by another instance');
+            this._logger.warn('Releasing expired token - lock may have been taken by another instance', {
+              doId: token.doId,
+              instanceId: this._instanceId,
+              tokenId: token.id,
+              currentHolderId: currentLock.holderId,
+            });
           }
           return;
         }
 
         // Check if our token is expired (warn but still release)
         if (this.isExpired(token)) {
-          console.warn('Releasing expired token');
+          this._logger.warn('Releasing expired token', {
+            doId: token.doId,
+            instanceId: this._instanceId,
+            tokenId: token.id,
+          });
         }
 
         // Mark the lock as released but preserve the sequence and epoch numbers

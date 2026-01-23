@@ -1,8 +1,8 @@
-import { docs, meta } from 'fumadocs-mdx:collections';
-import { createMDXSource } from 'fumadocs-mdx/runtime/next';
+import { docs, meta } from '@/.source/server';
+import { toFumadocsSource } from 'fumadocs-mdx/runtime/server';
 import { loader } from 'fumadocs-core/source';
 
 export const source = loader({
   baseUrl: '/docs',
-  source: createMDXSource(docs, meta),
+  source: toFumadocsSource(docs, meta),
 });

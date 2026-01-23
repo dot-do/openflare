@@ -1,5 +1,5 @@
 # =============================================================================
-# dotdo - Production Stack
+# openflare - Production Stack
 # Stateless DO deployment with external state (Turso + R2)
 # =============================================================================
 #
@@ -13,20 +13,31 @@
 #   - External Turso database provisioned
 #   - R2 or S3-compatible storage configured
 #
+# Runtime Features:
+#   - @openflare/runtime integration for DO state persistence
+#   - Graceful shutdown with automatic state checkpointing
+#   - Health checks verify runtime readiness
+#   - Fencing/distributed locking for single-writer semantics
+#
 # =============================================================================
 
 services:
   # ---------------------------------------------------------------------------
-  # Main Application - Stateless DOs
+  # Main Application - Stateless DOs with @openflare/runtime
   # ---------------------------------------------------------------------------
   app:
-    image: ${DOTDO_IMAGE:-ghcr.io/dot-do/dotdo:latest}
+    image: ${OPENFLARE_IMAGE:-ghcr.io/openflare/openflare:latest}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
     # Note: container_name removed to allow replicas in swarm mode
     ports:
       - "${PORT:-8787}:8787"
+    volumes:
+      # Persistent storage for DO state (local volumes for development, use cloud storage in production)
+      - openflare-do-state:/app/data/iceberg
+      - openflare-wal-data:/app/data/wal
+      - openflare-checkpoints:/app/data/checkpoints
     environment:
       - NODE_ENV=production
       - PORT=8787
@@ -37,13 +48,29 @@ services:
       - R2_ENDPOINT=${R2_ENDPOINT:?R2_ENDPOINT is required}
       - R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID:?R2_ACCESS_KEY_ID is required}
       - R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY:?R2_SECRET_ACCESS_KEY is required}
-      - R2_BUCKET=${R2_BUCKET:-dotdo-iceberg}
+      - R2_BUCKET=${R2_BUCKET:-openflare-iceberg}
+      # Also expose as S3 for compatibility
+      - S3_ENDPOINT=${R2_ENDPOINT}
+      - AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}
+      - S3_BUCKET=${R2_BUCKET:-openflare-iceberg}
+      # OpenFlare Runtime Configuration
+      - OPENFLARE_RUNTIME_ENABLED=true
+      - OPENFLARE_CHECKPOINT_INTERVAL_MS=${OPENFLARE_CHECKPOINT_INTERVAL_MS:-60000}
+      - OPENFLARE_AUTO_PERSIST=${OPENFLARE_AUTO_PERSIST:-true}
+      - OPENFLARE_AUTO_ACQUIRE_LOCK=${OPENFLARE_AUTO_ACQUIRE_LOCK:-true}
+      - OPENFLARE_LOCK_TTL_MS=${OPENFLARE_LOCK_TTL_MS:-30000}
+      - OPENFLARE_SHUTDOWN_TIMEOUT_MS=${OPENFLARE_SHUTDOWN_TIMEOUT_MS:-30000}
+      # Iceberg Storage Configuration
+      - ICEBERG_ENABLED=true
+      - ICEBERG_NAMESPACE=${ICEBERG_NAMESPACE:-openflare}
+      - STORAGE_BACKEND=r2
       # Observability
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-      - OTEL_SERVICE_NAME=dotdo
+      - OTEL_SERVICE_NAME=openflare
     networks:
-      - dotdo-network
+      - openflare-network
     deploy:
       replicas: ${REPLICAS:-2}
       resources:
@@ -63,12 +90,15 @@ services:
         delay: 10s
         failure_action: rollback
         order: start-first
+    # Health check: verify both runtime initialization and application health
     healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8787/health"]
+      test: ["CMD-SHELL", "test -f /tmp/openflare_runtime_ready && wget --no-verbose --tries=1 --spider http://localhost:8787/health"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 30s
+    # Graceful shutdown: allow time for state persistence
+    stop_grace_period: 45s
     logging:
       driver: json-file
       options:
@@ -77,26 +107,26 @@ services:
     labels:
       - "traefik.enable=true"
       # HTTP routing
-      - "traefik.http.routers.dotdo.rule=Host(`${DOMAIN:-dotdo.local}`)"
-      - "traefik.http.routers.dotdo.entrypoints=web"
-      - "traefik.http.services.dotdo.loadbalancer.server.port=8787"
-      - "traefik.http.services.dotdo.loadbalancer.sticky.cookie=true"
-      - "traefik.http.services.dotdo.loadbalancer.sticky.cookie.name=dotdo-affinity"
+      - "traefik.http.routers.openflare.rule=Host(`${DOMAIN:-openflare.local}`)"
+      - "traefik.http.routers.openflare.entrypoints=web"
+      - "traefik.http.services.openflare.loadbalancer.server.port=8787"
+      - "traefik.http.services.openflare.loadbalancer.sticky.cookie=true"
+      - "traefik.http.services.openflare.loadbalancer.sticky.cookie.name=openflare-affinity"
       # HTTPS routing (when TLS is configured)
-      - "traefik.http.routers.dotdo-secure.rule=Host(`${DOMAIN:-dotdo.local}`)"
-      - "traefik.http.routers.dotdo-secure.entrypoints=websecure"
-      - "traefik.http.routers.dotdo-secure.tls=true"
-      - "traefik.http.routers.dotdo-secure.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.openflare-secure.rule=Host(`${DOMAIN:-openflare.local}`)"
+      - "traefik.http.routers.openflare-secure.entrypoints=websecure"
+      - "traefik.http.routers.openflare-secure.tls=true"
+      - "traefik.http.routers.openflare-secure.tls.certresolver=letsencrypt"
       # Health check middleware
-      - "traefik.http.middlewares.dotdo-healthcheck.healthcheck.path=/health"
-      - "traefik.http.middlewares.dotdo-healthcheck.healthcheck.interval=10s"
+      - "traefik.http.middlewares.openflare-healthcheck.healthcheck.path=/health"
+      - "traefik.http.middlewares.openflare-healthcheck.healthcheck.interval=10s"
 
   # ---------------------------------------------------------------------------
   # Traefik - Production Reverse Proxy
   # ---------------------------------------------------------------------------
   traefik:
     image: traefik:v3.2
-    container_name: dotdo-traefik
+    container_name: openflare-traefik
     command:
       - "--api.dashboard=true"
       - "--providers.docker=true"
@@ -105,7 +135,7 @@ services:
       - "--entrypoints.websecure.address=:443"
       # Let's Encrypt for automatic TLS
       - "--certificatesresolvers.letsencrypt.acme.tlschallenge=true"
-      - "--certificatesresolvers.letsencrypt.acme.email=${ACME_EMAIL:-admin@dotdo.dev}"
+      - "--certificatesresolvers.letsencrypt.acme.email=${ACME_EMAIL:-admin@openflare.dev}"
       - "--certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json"
       # HTTP to HTTPS redirect
       - "--entrypoints.web.http.redirections.entryPoint.to=websecure"
@@ -122,7 +152,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - letsencrypt:/letsencrypt
     networks:
-      - dotdo-network
+      - openflare-network
     deploy:
       placement:
         constraints:
@@ -139,7 +169,7 @@ services:
     restart: unless-stopped
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.traefik.rule=Host(`traefik.${DOMAIN:-dotdo.local}`)"
+      - "traefik.http.routers.traefik.rule=Host(`traefik.${DOMAIN:-openflare.local}`)"
       - "traefik.http.routers.traefik.service=api@internal"
       - "traefik.http.routers.traefik.middlewares=traefik-auth"
       - "traefik.http.middlewares.traefik-auth.basicauth.users=${TRAEFIK_BASIC_AUTH:-}"
@@ -149,12 +179,12 @@ services:
   # ---------------------------------------------------------------------------
   redis:
     image: redis:7-alpine
-    container_name: dotdo-redis
+    container_name: openflare-redis
     command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
     volumes:
       - redis-data:/data
     networks:
-      - dotdo-network
+      - openflare-network
     deploy:
       resources:
         limits:
@@ -173,14 +203,25 @@ services:
 # Networks
 # =============================================================================
 networks:
-  dotdo-network:
+  openflare-network:
     driver: bridge
 
 # =============================================================================
-# Volumes
+# Volumes - Persistent storage for DO state and runtime data
 # =============================================================================
 volumes:
+  # TLS certificates
   letsencrypt:
     driver: local
+  # Redis cache data
   redis-data:
+    driver: local
+  # OpenFlare DO state (Iceberg format)
+  openflare-do-state:
+    driver: local
+  # OpenFlare WAL (Write-Ahead Log) for crash recovery
+  openflare-wal-data:
+    driver: local
+  # OpenFlare checkpoints for state persistence
+  openflare-checkpoints:
     driver: local

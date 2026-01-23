@@ -1,5 +1,5 @@
 /**
- * DoSQL Storage Backend - Implements DurableObjectStorage using @dotdo/dosql
+ * DoSQL Storage Backend - Implements DurableObjectStorage using dosql
  *
  * Replaces sql.js with a lightweight in-memory key-value store with:
  * - No WASM overhead (sql.js is ~600KB)
@@ -9,7 +9,11 @@
  * @module @openflare/do/state/dosql-backend
  */
 
-import type { DurableObjectStorage, DurableObjectId } from '@cloudflare/workers-types';
+import type { DurableObjectStorage, DurableObjectId, SqlStorage, SqlStorageCursor, SqlStorageStatement, SqlStorageValue, SyncKvStorage, SyncKvListOptions, DurableObjectTransaction, DurableObjectGetOptions, DurableObjectPutOptions, DurableObjectGetAlarmOptions, DurableObjectSetAlarmOptions } from '@cloudflare/workers-types';
+// Import optimized serialization utilities
+import { serialize, deserialize } from './serialization.js';
+// Import shared MinimalSQLEngine with FK constraint support
+import { MinimalSQLEngine } from './minimal-sql-engine.js';
 // Import FSX backends and utilities
 import {
   SnapshotManager,
@@ -19,76 +23,7 @@ import {
   type FSXBackend,
   type ManifestEntry,
   type DurableObjectStorageLike,
-} from '@dotdo/dosql/fsx';
-
-// ============================================================================
-// Serialization Utilities (same as sql.js version for compatibility)
-// ============================================================================
-
-/** Type marker for serialized special values */
-interface TypedValue {
-  __type: string;
-  value?: unknown;
-}
-
-/**
- * Serialize a JavaScript value for storage.
- */
-function serialize(value: unknown): string {
-  if (value === null) return 'null';
-  if (value === undefined) return '{"__type":"undefined"}';
-
-  const type = typeof value;
-  if (type === 'string' || type === 'boolean') {
-    return JSON.stringify(value);
-  }
-  if (type === 'number') {
-    if (Number.isNaN(value)) return '{"__type":"NaN"}';
-    if (value === Infinity) return '{"__type":"Infinity"}';
-    if (value === -Infinity) return '{"__type":"-Infinity"}';
-    return JSON.stringify(value);
-  }
-
-  return JSON.stringify(value, (_, v) => {
-    if (v === undefined) return { __type: 'undefined' };
-    if (typeof v === 'number') {
-      if (Number.isNaN(v)) return { __type: 'NaN' };
-      if (v === Infinity) return { __type: 'Infinity' };
-      if (v === -Infinity) return { __type: '-Infinity' };
-    }
-    if (typeof v === 'bigint') return { __type: 'bigint', value: v.toString() };
-    if (v instanceof Date) return { __type: 'Date', value: v.toISOString() };
-    if (v instanceof Uint8Array) return { __type: 'Uint8Array', value: Array.from(v) };
-    if (v instanceof ArrayBuffer) return { __type: 'ArrayBuffer', value: Array.from(new Uint8Array(v)) };
-    if (v instanceof Map) return { __type: 'Map', value: Array.from(v.entries()) };
-    if (v instanceof Set) return { __type: 'Set', value: Array.from(v) };
-    return v;
-  });
-}
-
-/**
- * Deserialize a stored JSON string back to JavaScript.
- */
-function deserialize<T>(json: string): T {
-  return JSON.parse(json, (_, v) => {
-    if (v && typeof v === 'object' && '__type' in v) {
-      const typed = v as TypedValue;
-      switch (typed.__type) {
-        case 'undefined': return undefined;
-        case 'NaN': return NaN;
-        case 'Infinity': return Infinity;
-        case '-Infinity': return -Infinity;
-        case 'bigint': return BigInt(typed.value as string);
-        case 'Date': return new Date(typed.value as string);
-        case 'Uint8Array': return new Uint8Array(typed.value as number[]);
-        case 'ArrayBuffer': return new Uint8Array(typed.value as number[]).buffer;
-        case 'Map': return new Map(typed.value as [unknown, unknown][]);
-        case 'Set': return new Set(typed.value as unknown[]);
-      }
-    }
-    return v;
-  });
-}
+} from 'dosql/fsx';
 
 // ============================================================================
 // DoSQL Persistence Adapter
@@ -164,415 +99,6 @@ export function createDoSQLPersistenceAdapter(
 }
 
 // ============================================================================
-// Minimal In-Memory SQL Engine (for SQL API compatibility)
-// ============================================================================
-
-interface TableColumn {
-  name: string;
-  type: string;
-}
-
-interface Table {
-  columns: TableColumn[];
-  rows: Map<string, Record<string, unknown>>;
-  autoIncrement: number;
-}
-
-/**
- * Minimal SQL engine for compatibility with sql.exec() API
- */
-class MinimalSQLEngine {
-  private tables = new Map<string, Table>();
-
-  exec(sql: string, params: unknown[]): { rows: Record<string, unknown>[]; changes: number } {
-    const normalizedSql = sql.trim();
-    const upperSql = normalizedSql.toUpperCase();
-
-    if (upperSql.startsWith('CREATE TABLE')) {
-      return this.createTable(normalizedSql);
-    }
-    if (upperSql.startsWith('INSERT')) {
-      return this.insert(normalizedSql, params);
-    }
-    if (upperSql.startsWith('SELECT')) {
-      return this.select(normalizedSql, params);
-    }
-    if (upperSql.startsWith('UPDATE')) {
-      return this.update(normalizedSql, params);
-    }
-    if (upperSql.startsWith('DELETE')) {
-      return this.delete(normalizedSql, params);
-    }
-    if (upperSql.startsWith('PRAGMA')) {
-      return { rows: [], changes: 0 }; // Ignore pragmas
-    }
-
-    throw new Error(`Unsupported SQL: ${sql}`);
-  }
-
-  private createTable(sql: string): { rows: Record<string, unknown>[]; changes: number } {
-    // Simple CREATE TABLE parsing
-    const match = sql.match(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|(\w+))\s*\(([\s\S]+)\)/i);
-    if (!match) {
-      throw new Error(`Invalid CREATE TABLE syntax: ${sql}`);
-    }
-
-    const tableName = match[1] || match[2];
-    const columnDefs = match[3];
-
-    const columns: TableColumn[] = [];
-    const parts = columnDefs.split(',');
-    for (const part of parts) {
-      const trimmed = part.trim();
-      // Skip constraints like PRIMARY KEY, UNIQUE, etc.
-      if (/^(PRIMARY|UNIQUE|FOREIGN|CHECK|CONSTRAINT)/i.test(trimmed)) {
-        continue;
-      }
-      const colMatch = trimmed.match(/^(\w+)\s+(\w+)/);
-      if (colMatch) {
-        columns.push({
-          name: colMatch[1],
-          type: colMatch[2].toUpperCase(),
-        });
-      }
-    }
-
-    this.tables.set(tableName, {
-      columns,
-      rows: new Map(),
-      autoIncrement: 1,
-    });
-
-    return { rows: [], changes: 0 };
-  }
-
-  private insert(sql: string, params: unknown[]): { rows: Record<string, unknown>[]; changes: number } {
-    // Check for multi-value INSERT: INSERT INTO t (cols) VALUES (v1), (v2), ...
-    const multiMatch = sql.match(/INSERT\s+INTO\s+(?:"([^"]+)"|(\w+))\s*\(([^)]+)\)\s*VALUES\s*(.*)/is);
-    if (multiMatch) {
-      const tableName = multiMatch[1] || multiMatch[2];
-      const columnList = multiMatch[3].split(',').map(c => c.trim());
-      const valuesStr = multiMatch[4];
-
-      const table = this.tables.get(tableName);
-      if (!table) {
-        throw new Error(`Table not found: ${tableName}`);
-      }
-
-      // Parse multiple value sets: (v1, v2), (v3, v4)
-      const valueSets: string[][] = [];
-      const valueSetRegex = /\(([^)]+)\)/g;
-      let valueSetMatch;
-      while ((valueSetMatch = valueSetRegex.exec(valuesStr)) !== null) {
-        valueSets.push(valueSetMatch[1].split(',').map(v => v.trim()));
-      }
-
-      if (valueSets.length === 0) {
-        throw new Error(`Invalid INSERT VALUES syntax: ${sql}`);
-      }
-
-      let paramIdx = 0;
-      let changes = 0;
-
-      for (const valueList of valueSets) {
-        const row: Record<string, unknown> = {};
-
-        for (let i = 0; i < columnList.length; i++) {
-          const col = columnList[i];
-          const val = i < valueList.length ? valueList[i] : 'NULL';
-
-          if (val === '?') {
-            row[col] = params[paramIdx++];
-          } else if (val.startsWith("'") && val.endsWith("'")) {
-            row[col] = val.slice(1, -1);
-          } else if (!isNaN(Number(val))) {
-            row[col] = Number(val);
-          } else if (val.toUpperCase() === 'NULL') {
-            row[col] = null;
-          } else {
-            row[col] = val;
-          }
-        }
-
-        // Auto-generate ID if not provided
-        const idCol = table.columns.find(c => c.name.toLowerCase() === 'id' && c.type === 'INTEGER');
-        if (idCol && row[idCol.name] === undefined) {
-          row[idCol.name] = table.autoIncrement++;
-        }
-
-        const id = row['id'] ?? table.autoIncrement++;
-        table.rows.set(String(id), row);
-        changes++;
-      }
-
-      return { rows: [], changes };
-    }
-
-    // Try INSERT INTO t VALUES format (no column list)
-    const noColMatch = sql.match(/INSERT\s+INTO\s+(?:"([^"]+)"|(\w+))\s+VALUES\s*\(([^)]+)\)/i);
-    if (noColMatch) {
-      const tableName = noColMatch[1] || noColMatch[2];
-      const valueList = noColMatch[3].split(',').map(v => v.trim());
-
-      const table = this.tables.get(tableName);
-      if (!table) {
-        throw new Error(`Table not found: ${tableName}`);
-      }
-
-      const columnList = table.columns.map(c => c.name);
-      const row: Record<string, unknown> = {};
-      let paramIdx = 0;
-
-      for (let i = 0; i < columnList.length; i++) {
-        const col = columnList[i];
-        const val = i < valueList.length ? valueList[i] : 'NULL';
-
-        if (val === '?') {
-          row[col] = params[paramIdx++];
-        } else if (val.startsWith("'") && val.endsWith("'")) {
-          row[col] = val.slice(1, -1);
-        } else if (!isNaN(Number(val))) {
-          row[col] = Number(val);
-        } else if (val.toUpperCase() === 'NULL') {
-          row[col] = null;
-        } else {
-          row[col] = val;
-        }
-      }
-
-      const idCol = table.columns.find(c => c.name.toLowerCase() === 'id' && c.type === 'INTEGER');
-      if (idCol && row[idCol.name] === undefined) {
-        row[idCol.name] = table.autoIncrement++;
-      }
-
-      const id = row['id'] ?? table.autoIncrement++;
-      table.rows.set(String(id), row);
-
-      return { rows: [], changes: 1 };
-    }
-
-    throw new Error(`Invalid INSERT syntax: ${sql}`);
-  }
-
-  private select(sql: string, params: unknown[]): { rows: Record<string, unknown>[]; changes: number } {
-    // Simple SELECT * FROM table WHERE col = ?
-    const fromMatch = sql.match(/FROM\s+(?:"([^"]+)"|(\w+))/i);
-    if (!fromMatch) {
-      // Handle SELECT 1 as value (constant expression)
-      const constMatch = sql.match(/SELECT\s+(.+)/i);
-      if (constMatch) {
-        const expr = constMatch[1].trim();
-        // Parse expressions like "1 as value"
-        const aliasMatch = expr.match(/(\d+)\s+as\s+(\w+)/i);
-        if (aliasMatch) {
-          return { rows: [{ [aliasMatch[2]]: Number(aliasMatch[1]) }], changes: 0 };
-        }
-      }
-      return { rows: [], changes: 0 };
-    }
-
-    const tableName = fromMatch[1] || fromMatch[2];
-    const table = this.tables.get(tableName);
-    if (!table) {
-      throw new Error(`Table not found: ${tableName}`);
-    }
-
-    let rows = Array.from(table.rows.values());
-
-    // Parse WHERE clause
-    const whereMatch = sql.match(/WHERE\s+(.+?)(?:\s+ORDER|\s+LIMIT|\s*$)/i);
-    if (whereMatch) {
-      rows = this.filterRows(rows, whereMatch[1], params);
-    }
-
-    // Parse ORDER BY
-    const orderMatch = sql.match(/ORDER\s+BY\s+(\w+)(?:\s+(ASC|DESC))?/i);
-    if (orderMatch) {
-      const col = orderMatch[1];
-      const desc = orderMatch[2]?.toUpperCase() === 'DESC';
-      rows = rows.sort((a, b) => {
-        const aVal = a[col];
-        const bVal = b[col];
-        if (aVal === bVal) return 0;
-        if (aVal === null || aVal === undefined) return desc ? -1 : 1;
-        if (bVal === null || bVal === undefined) return desc ? 1 : -1;
-        const cmp = aVal < bVal ? -1 : 1;
-        return desc ? -cmp : cmp;
-      });
-    }
-
-    // Parse LIMIT
-    const limitMatch = sql.match(/LIMIT\s+(\d+)/i);
-    if (limitMatch) {
-      rows = rows.slice(0, Number(limitMatch[1]));
-    }
-
-    return { rows, changes: 0 };
-  }
-
-  private update(sql: string, params: unknown[]): { rows: Record<string, unknown>[]; changes: number } {
-    const match = sql.match(/UPDATE\s+(?:"([^"]+)"|(\w+))\s+SET\s+(.+?)(?:\s+WHERE\s+(.+))?$/i);
-    if (!match) {
-      throw new Error(`Invalid UPDATE syntax: ${sql}`);
-    }
-
-    const tableName = match[1] || match[2];
-    const setClause = match[3];
-    const whereClause = match[4];
-
-    const table = this.tables.get(tableName);
-    if (!table) {
-      throw new Error(`Table not found: ${tableName}`);
-    }
-
-    let rows = Array.from(table.rows.entries());
-
-    // Count params used in SET clause
-    const setParams = (setClause.match(/\?/g) || []).length;
-    let paramIdx = 0;
-
-    // Parse SET assignments
-    const assignments = setClause.split(',').map(a => {
-      const [col, expr] = a.split('=').map(s => s.trim());
-      return { col, expr };
-    });
-
-    // Apply WHERE filter
-    if (whereClause) {
-      const whereParams = params.slice(setParams);
-      rows = rows.filter(([_, row]) => this.evaluateCondition(row, whereClause, whereParams));
-    }
-
-    // Apply updates
-    let changes = 0;
-    for (const [id, row] of rows) {
-      paramIdx = 0;
-      for (const { col, expr } of assignments) {
-        if (expr === '?') {
-          row[col] = params[paramIdx++];
-        } else if (expr.includes('+')) {
-          // Handle col + ?
-          const addMatch = expr.match(/(\w+)\s*\+\s*(.+)/);
-          if (addMatch) {
-            const baseCol = addMatch[1];
-            const addExpr = addMatch[2].trim();
-            const addVal = addExpr === '?' ? Number(params[paramIdx++]) : Number(addExpr);
-            row[col] = Number(row[baseCol] ?? 0) + addVal;
-          }
-        } else if (expr.startsWith("'")) {
-          row[col] = expr.slice(1, -1);
-        } else if (!isNaN(Number(expr))) {
-          row[col] = Number(expr);
-        }
-      }
-      table.rows.set(id, row);
-      changes++;
-    }
-
-    return { rows: [], changes };
-  }
-
-  private delete(sql: string, params: unknown[]): { rows: Record<string, unknown>[]; changes: number } {
-    const match = sql.match(/DELETE\s+FROM\s+(?:"([^"]+)"|(\w+))(?:\s+WHERE\s+(.+))?$/i);
-    if (!match) {
-      throw new Error(`Invalid DELETE syntax: ${sql}`);
-    }
-
-    const tableName = match[1] || match[2];
-    const whereClause = match[3];
-
-    const table = this.tables.get(tableName);
-    if (!table) {
-      throw new Error(`Table not found: ${tableName}`);
-    }
-
-    let changes = 0;
-
-    if (whereClause) {
-      const idsToDelete: string[] = [];
-      for (const [id, row] of table.rows) {
-        if (this.evaluateCondition(row, whereClause, params)) {
-          idsToDelete.push(id);
-        }
-      }
-      for (const id of idsToDelete) {
-        table.rows.delete(id);
-        changes++;
-      }
-    } else {
-      changes = table.rows.size;
-      table.rows.clear();
-    }
-
-    return { rows: [], changes };
-  }
-
-  private filterRows(rows: Record<string, unknown>[], where: string, params: unknown[]): Record<string, unknown>[] {
-    return rows.filter(row => this.evaluateCondition(row, where, params));
-  }
-
-  private evaluateCondition(row: Record<string, unknown>, condition: string, params: unknown[]): boolean {
-    // Split by AND
-    const conditions = condition.split(/\s+AND\s+/i);
-    let paramIdx = 0;
-
-    for (const cond of conditions) {
-      const match = cond.match(/(\w+)\s*(=|!=|<>|>|<|>=|<=|LIKE|IS)\s*(.+)/i);
-      if (!match) continue;
-
-      const [, col, op, valExpr] = match;
-      const rowVal = row[col];
-      let compareVal: unknown;
-
-      if (valExpr.trim() === '?') {
-        compareVal = params[paramIdx++];
-      } else if (valExpr.startsWith("'")) {
-        compareVal = valExpr.slice(1, -1);
-      } else if (valExpr.toUpperCase() === 'NULL') {
-        compareVal = null;
-      } else if (!isNaN(Number(valExpr))) {
-        compareVal = Number(valExpr);
-      } else {
-        compareVal = valExpr;
-      }
-
-      switch (op.toUpperCase()) {
-        case '=':
-          if (rowVal !== compareVal) return false;
-          break;
-        case '!=':
-        case '<>':
-          if (rowVal === compareVal) return false;
-          break;
-        case '>':
-          if (!(Number(rowVal) > Number(compareVal))) return false;
-          break;
-        case '<':
-          if (!(Number(rowVal) < Number(compareVal))) return false;
-          break;
-        case '>=':
-          if (!(Number(rowVal) >= Number(compareVal))) return false;
-          break;
-        case '<=':
-          if (!(Number(rowVal) <= Number(compareVal))) return false;
-          break;
-        case 'IS':
-          if (compareVal === null && rowVal !== null) return false;
-          break;
-        case 'LIKE':
-          if (typeof rowVal === 'string' && typeof compareVal === 'string') {
-            const regex = new RegExp('^' + compareVal.replace(/%/g, '.*').replace(/_/g, '.') + '$', 'i');
-            if (!regex.test(rowVal)) return false;
-          }
-          break;
-      }
-    }
-
-    return true;
-  }
-}
-
-// ============================================================================
 // DoSQL Storage Backend
 // ============================================================================
 
@@ -593,8 +119,11 @@ export interface DoSQLStorageOptions {
 /**
  * DoSQL-based storage implementation using a lightweight in-memory KV store
  * and MinimalSQLEngine for SQL compatibility.
+ *
+ * Implements the DurableObjectStorage interface to allow proper type compatibility
+ * without unsafe type assertions.
  */
-export class DoSQLStorage {
+export class DoSQLStorage implements DurableObjectStorage {
   private readonly _kvStore = new Map<string, string>();
   private readonly _sqlEngine = new MinimalSQLEngine();
   private readonly _fsxBackend: FSXBackend;
@@ -644,11 +173,11 @@ export class DoSQLStorage {
 
   async get<T = unknown>(key: string): Promise<T | undefined>;
   async get<T = unknown>(keys: string[]): Promise<Map<string, T>>;
-  async get<T = unknown>(key: string, options: unknown): Promise<T | undefined>;
-  async get<T = unknown>(keys: string[], options: unknown): Promise<Map<string, T>>;
+  async get<T = unknown>(key: string, options: DurableObjectGetOptions): Promise<T | undefined>;
+  async get<T = unknown>(keys: string[], options: DurableObjectGetOptions): Promise<Map<string, T>>;
   async get<T = unknown>(
     keyOrKeys: string | string[],
-    _options?: unknown
+    _options?: DurableObjectGetOptions
   ): Promise<T | undefined | Map<string, T>> {
     if (Array.isArray(keyOrKeys)) {
       const result = new Map<string, T>();
@@ -669,14 +198,14 @@ export class DoSQLStorage {
   }
 
   async put<T>(key: string, value: T): Promise<void>;
-  async put<T>(key: string, value: T, options: unknown): Promise<void>;
+  async put<T>(key: string, value: T, options: DurableObjectPutOptions): Promise<void>;
   async put<T>(entries: Map<string, T>): Promise<void>;
-  async put<T>(entries: Map<string, T>, options: unknown): Promise<void>;
+  async put<T>(entries: Map<string, T>, options: DurableObjectPutOptions): Promise<void>;
   async put(entries: Record<string, unknown>): Promise<void>;
   async put<T>(
     keyOrEntries: string | Map<string, T> | Record<string, unknown>,
-    valueOrOptions?: T | unknown,
-    _options?: unknown
+    valueOrOptions?: T | DurableObjectPutOptions,
+    _options?: DurableObjectPutOptions
   ): Promise<void> {
     this._changeCount++;
 
@@ -696,12 +225,12 @@ export class DoSQLStorage {
   }
 
   async delete(key: string): Promise<boolean>;
-  async delete(key: string, options: unknown): Promise<boolean>;
+  async delete(key: string, options: DurableObjectPutOptions): Promise<boolean>;
   async delete(keys: string[]): Promise<number>;
-  async delete(keys: string[], options: unknown): Promise<number>;
+  async delete(keys: string[], options: DurableObjectPutOptions): Promise<number>;
   async delete(
     keyOrKeys: string | string[],
-    _options?: unknown
+    _options?: DurableObjectPutOptions
   ): Promise<boolean | number> {
     this._changeCount++;
 
@@ -718,7 +247,7 @@ export class DoSQLStorage {
     }
   }
 
-  async deleteAll(_options?: unknown): Promise<void> {
+  async deleteAll(_options?: DurableObjectPutOptions): Promise<void> {
     this._changeCount++;
     this._kvStore.clear();
   }
@@ -779,14 +308,14 @@ export class DoSQLStorage {
     return result;
   }
 
-  async transaction<T>(closure: (txn: DoSQLTransaction) => Promise<T>): Promise<T>;
-  async transaction<T>(options: unknown, closure: (txn: DoSQLTransaction) => Promise<T>): Promise<T>;
+  async transaction<T>(closure: (txn: DurableObjectTransaction) => Promise<T>): Promise<T>;
+  async transaction<T>(options: DurableObjectPutOptions, closure: (txn: DurableObjectTransaction) => Promise<T>): Promise<T>;
   async transaction<T>(
-    closureOrOptions: ((txn: DoSQLTransaction) => Promise<T>) | unknown,
-    maybeClosure?: (txn: DoSQLTransaction) => Promise<T>
+    closureOrOptions: ((txn: DurableObjectTransaction) => Promise<T>) | DurableObjectPutOptions,
+    maybeClosure?: (txn: DurableObjectTransaction) => Promise<T>
   ): Promise<T> {
     const closure = typeof closureOrOptions === 'function'
-      ? closureOrOptions as (txn: DoSQLTransaction) => Promise<T>
+      ? closureOrOptions as (txn: DurableObjectTransaction) => Promise<T>
       : maybeClosure!;
 
     // Take a snapshot of current KV data for rollback
@@ -827,17 +356,17 @@ export class DoSQLStorage {
   // Alarm Methods
   // ============================================================================
 
-  async getAlarm(_options?: unknown): Promise<number | null> {
+  async getAlarm(_options?: DurableObjectGetAlarmOptions): Promise<number | null> {
     return this._alarm;
   }
 
-  async setAlarm(scheduledTime: number | Date, _options?: unknown): Promise<void> {
+  async setAlarm(scheduledTime: number | Date, _options?: DurableObjectSetAlarmOptions): Promise<void> {
     this._alarm = scheduledTime instanceof Date
       ? scheduledTime.getTime()
       : scheduledTime;
   }
 
-  async deleteAlarm(_options?: unknown): Promise<void> {
+  async deleteAlarm(_options?: DurableObjectSetAlarmOptions): Promise<void> {
     this._alarm = null;
   }
 
@@ -849,8 +378,69 @@ export class DoSQLStorage {
   // SQL API
   // ============================================================================
 
-  get sql(): DoSQLSqlStorage {
+  get sql(): SqlStorage {
     return new DoSQLSqlStorage(this._sqlEngine);
+  }
+
+  // ============================================================================
+  // Synchronous KV API (DurableObjectStorage interface requirement)
+  // ============================================================================
+
+  get kv(): SyncKvStorage {
+    return new DoSQLSyncKvStorage(this._kvStore);
+  }
+
+  // ============================================================================
+  // Synchronous Transaction API (DurableObjectStorage interface requirement)
+  // ============================================================================
+
+  transactionSync<T>(closure: () => T): T {
+    // Take a snapshot of current KV data for rollback
+    const snapshot = new Map(this._kvStore);
+
+    this._inTransaction = true;
+    this._transactionRollback = false;
+
+    try {
+      const result = closure();
+      if (this._transactionRollback) {
+        this._kvStore.clear();
+        for (const [k, v] of snapshot) {
+          this._kvStore.set(k, v);
+        }
+        throw new Error('Transaction rolled back');
+      }
+      return result;
+    } catch (error) {
+      this._kvStore.clear();
+      for (const [k, v] of snapshot) {
+        this._kvStore.set(k, v);
+      }
+      throw error;
+    } finally {
+      this._inTransaction = false;
+      this._transactionRollback = false;
+    }
+  }
+
+  // ============================================================================
+  // Bookmark API (DurableObjectStorage interface requirement)
+  // These are stubs - bookmarks are not supported in this implementation
+  // ============================================================================
+
+  async getCurrentBookmark(): Promise<string> {
+    // Return a synthetic bookmark based on current time
+    return `bookmark:${Date.now()}`;
+  }
+
+  async getBookmarkForTime(timestamp: number | Date): Promise<string> {
+    const ts = timestamp instanceof Date ? timestamp.getTime() : timestamp;
+    return `bookmark:${ts}`;
+  }
+
+  async onNextSessionRestoreBookmark(bookmark: string): Promise<string> {
+    // Bookmarks are not supported in stateless mode - return the same bookmark
+    return bookmark;
   }
 }
 
@@ -858,25 +448,198 @@ export class DoSQLStorage {
 // SQL Storage Interface
 // ============================================================================
 
-interface SqlExecResult {
-  results: Record<string, unknown>[];
-  changes: number;
+/**
+ * Iterator result type for SqlStorageCursor
+ */
+type SqlCursorIteratorResult<T> =
+  | { done?: false; value: T }
+  | { done: true; value?: never };
+
+/**
+ * DoSQL implementation of SqlStorageCursor that wraps query results
+ */
+class DoSQLSqlStorageCursor<T extends Record<string, SqlStorageValue>> implements SqlStorageCursor<T> {
+  private readonly _results: T[];
+  private _index: number = 0;
+  readonly columnNames: string[];
+  private _rowsRead: number = 0;
+  private readonly _rowsWritten: number;
+
+  constructor(results: T[], columnNames: string[], rowsWritten: number = 0) {
+    this._results = results;
+    this.columnNames = columnNames;
+    this._rowsWritten = rowsWritten;
+  }
+
+  next(): SqlCursorIteratorResult<T> {
+    if (this._index < this._results.length) {
+      this._rowsRead++;
+      return { done: false, value: this._results[this._index++] };
+    }
+    return { done: true };
+  }
+
+  toArray(): T[] {
+    const remaining = this._results.slice(this._index);
+    this._rowsRead += remaining.length;
+    this._index = this._results.length;
+    return remaining;
+  }
+
+  one(): T {
+    if (this._index < this._results.length) {
+      this._rowsRead++;
+      return this._results[this._index++];
+    }
+    throw new Error('Query returned no results');
+  }
+
+  *raw<U extends SqlStorageValue[]>(): IterableIterator<U> {
+    while (this._index < this._results.length) {
+      const row = this._results[this._index++];
+      this._rowsRead++;
+      // Map record values to array based on column order
+      // The type assertion here is necessary because TypeScript cannot verify
+      // that the mapped array matches the user-specified tuple type U
+      const values = this.columnNames.map(col => row[col] as SqlStorageValue);
+      yield values as U;
+    }
+  }
+
+  get rowsRead(): number {
+    return this._rowsRead;
+  }
+
+  get rowsWritten(): number {
+    return this._rowsWritten;
+  }
+
+  /**
+   * Alias for rowsWritten - provided for backward compatibility with tests
+   * that expect a `.changes` property on the result.
+   */
+  get changes(): number {
+    return this._rowsWritten;
+  }
+
+  /**
+   * Alias for toArray() - provided for backward compatibility with tests
+   * that expect a `.results` property on the result.
+   */
+  get results(): T[] {
+    // Return all results without consuming the iterator
+    return [...this._results];
+  }
+
+  [Symbol.iterator](): IterableIterator<T> {
+    const self = this;
+    return {
+      [Symbol.iterator]() { return this; },
+      next(): IteratorResult<T> {
+        const result = self.next();
+        if (result.done) {
+          return { done: true, value: undefined };
+        }
+        return { done: false, value: result.value };
+      }
+    };
+  }
 }
 
-class DoSQLSqlStorage {
+/**
+ * DoSQL implementation of SqlStorage interface
+ */
+class DoSQLSqlStorage implements SqlStorage {
   private readonly _engine: MinimalSQLEngine;
 
   constructor(engine: MinimalSQLEngine) {
     this._engine = engine;
   }
 
-  async exec(query: string, ...params: unknown[]): Promise<SqlExecResult> {
-    const result = this._engine.exec(query, params);
+  exec<T extends Record<string, SqlStorageValue>>(
+    query: string,
+    ...bindings: unknown[]
+  ): SqlStorageCursor<T> {
+    const result = this._engine.exec(query, bindings);
+    const columnNames = result.rows.length > 0 ? Object.keys(result.rows[0]) : [];
+    return new DoSQLSqlStorageCursor<T>(
+      result.rows as T[],
+      columnNames,
+      result.changes
+    );
+  }
 
-    return {
-      results: result.rows,
-      changes: result.changes ?? 0,
-    };
+  get databaseSize(): number {
+    // Not tracked in our minimal implementation
+    return 0;
+  }
+
+  // These are exposed as static class references in Cloudflare's implementation
+  // We provide placeholder implementations that throw if used
+  get Cursor(): typeof SqlStorageCursor {
+    throw new Error('SqlStorageCursor class reference not available in DoSQL implementation');
+  }
+
+  get Statement(): typeof SqlStorageStatement {
+    throw new Error('SqlStorageStatement class reference not available in DoSQL implementation');
+  }
+}
+
+/**
+ * DoSQL implementation of SyncKvStorage interface
+ */
+class DoSQLSyncKvStorage implements SyncKvStorage {
+  private readonly _kvStore: Map<string, string>;
+
+  constructor(kvStore: Map<string, string>) {
+    this._kvStore = kvStore;
+  }
+
+  get<T = unknown>(key: string): T | undefined {
+    const value = this._kvStore.get(key);
+    if (value !== undefined) {
+      return deserialize<T>(value);
+    }
+    return undefined;
+  }
+
+  *list<T = unknown>(options?: SyncKvListOptions): Iterable<[string, T]> {
+    let keys = Array.from(this._kvStore.keys()).sort();
+
+    if (options?.prefix) {
+      keys = keys.filter(k => k.startsWith(options.prefix!));
+    }
+    if (options?.start) {
+      keys = keys.filter(k => k >= options.start!);
+    }
+    if (options?.startAfter) {
+      keys = keys.filter(k => k > options.startAfter!);
+    }
+    if (options?.end) {
+      keys = keys.filter(k => k < options.end!);
+    }
+    if (options?.reverse) {
+      keys = keys.reverse();
+    }
+    if (options?.limit !== undefined) {
+      keys = keys.slice(0, options.limit);
+    }
+
+    for (const key of keys) {
+      const value = this._kvStore.get(key);
+      if (value !== undefined) {
+        yield [key, deserialize<T>(value)];
+      }
+    }
+  }
+
+  put<T>(key: string, value: T): void {
+    const serialized = serialize(value);
+    this._kvStore.set(key, serialized);
+  }
+
+  delete(key: string): boolean {
+    return this._kvStore.delete(key);
   }
 }
 
@@ -884,7 +647,10 @@ class DoSQLSqlStorage {
 // Transaction Wrapper
 // ============================================================================
 
-class DoSQLTransaction {
+/**
+ * DoSQL implementation of DurableObjectTransaction interface
+ */
+class DoSQLTransaction implements DurableObjectTransaction {
   private readonly _storage: DoSQLStorage;
 
   constructor(storage: DoSQLStorage) {
@@ -901,8 +667,8 @@ class DoSQLTransaction {
   }
 
   async put<T>(key: string, value: T): Promise<void>;
-  async put<T>(entries: Map<string, T>): Promise<void>;
-  async put<T>(keyOrEntries: string | Map<string, T>, value?: T): Promise<void> {
+  async put<T>(entries: Record<string, T>): Promise<void>;
+  async put<T>(keyOrEntries: string | Record<string, T>, value?: T): Promise<void> {
     if (typeof keyOrEntries === 'string') {
       return this._storage.put(keyOrEntries, value!);
     }
@@ -918,10 +684,6 @@ class DoSQLTransaction {
     return this._storage.delete(keyOrKeys);
   }
 
-  async deleteAll(): Promise<void> {
-    return this._storage.deleteAll();
-  }
-
   async list<T = unknown>(options?: {
     start?: string;
     startAfter?: string;
@@ -933,8 +695,29 @@ class DoSQLTransaction {
     return this._storage.list<T>(options);
   }
 
+  /**
+   * Delete all keys from storage within the transaction
+   * Note: This method is not part of the official DurableObjectTransaction interface
+   * but is provided for convenience and test compatibility.
+   */
+  async deleteAll(): Promise<void> {
+    return this._storage.deleteAll();
+  }
+
   rollback(): void {
     this._storage.markRollback();
+  }
+
+  async getAlarm(): Promise<number | null> {
+    return this._storage.getAlarm();
+  }
+
+  async setAlarm(scheduledTime: number | Date): Promise<void> {
+    return this._storage.setAlarm(scheduledTime);
+  }
+
+  async deleteAlarm(): Promise<void> {
+    return this._storage.deleteAlarm();
   }
 }
 
@@ -964,3 +747,7 @@ export function createDoSQLStorageWithDO(
 }
 
 export type { DoSQLTransaction };
+
+// Re-export utilities for backwards compatibility
+export { serialize, deserialize };
+export { MinimalSQLEngine };

@@ -20,7 +20,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.dev
-    container_name: dotdo-app
+    container_name: openflare-app
     ports:
       - "8787:8787"
     volumes:
@@ -29,6 +29,9 @@ services:
       # Preserve node_modules from container
       - /app/node_modules
       - /app/packages/duckdb-worker/node_modules
+      # Persistent storage for DO state (development)
+      - openflare-do-state:/app/data/iceberg
+      - openflare-wal-data:/app/data/wal
     environment:
       - NODE_ENV=development
       - PORT=8787
@@ -39,22 +42,36 @@ services:
       - R2_ENDPOINT=http://minio:9000
       - R2_ACCESS_KEY_ID=minioadmin
       - R2_SECRET_ACCESS_KEY=minioadmin
-      - R2_BUCKET=dotdo-iceberg
+      - R2_BUCKET=openflare-iceberg
       # Logging
       - LOG_LEVEL=debug
+      # OpenFlare Runtime Configuration
+      - OPENFLARE_RUNTIME_ENABLED=true
+      - OPENFLARE_CHECKPOINT_INTERVAL_MS=30000
+      - OPENFLARE_AUTO_PERSIST=true
+      - OPENFLARE_AUTO_ACQUIRE_LOCK=true
+      - OPENFLARE_LOCK_TTL_MS=30000
+      - OPENFLARE_SHUTDOWN_TIMEOUT_MS=15000
+      # Iceberg Storage Configuration
+      - ICEBERG_ENABLED=true
+      - ICEBERG_NAMESPACE=openflare
+      - STORAGE_BACKEND=minio
     depends_on:
       turso-local:
         condition: service_healthy
       minio:
         condition: service_healthy
     networks:
-      - dotdo-network
+      - openflare-network
+    # Health check verifies both runtime readiness and application health
     healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8787/health"]
+      test: ["CMD-SHELL", "test -f /tmp/openflare_runtime_ready && wget --no-verbose --tries=1 --spider http://localhost:8787/health"]
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 15s
+      start_period: 20s
+    # Graceful shutdown configuration
+    stop_grace_period: 30s
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
@@ -63,7 +80,7 @@ services:
   # ---------------------------------------------------------------------------
   turso-local:
     image: ghcr.io/tursodatabase/libsql-server:latest
-    container_name: dotdo-turso
+    container_name: openflare-turso
     ports:
       - "8080:8080"      # HTTP API
       - "5001:5001"      # gRPC
@@ -73,7 +90,7 @@ services:
       - SQLD_NODE=primary
       - SQLD_HTTP_LISTEN_ADDR=0.0.0.0:8080
     networks:
-      - dotdo-network
+      - openflare-network
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 10s
@@ -88,7 +105,7 @@ services:
   # ---------------------------------------------------------------------------
   minio:
     image: minio/minio:latest
-    container_name: dotdo-minio
+    container_name: openflare-minio
     command: server /data --console-address ":9001"
     ports:
       - "9000:9000"      # S3 API
@@ -99,7 +116,7 @@ services:
       - MINIO_ROOT_USER=minioadmin
       - MINIO_ROOT_PASSWORD=minioadmin
     networks:
-      - dotdo-network
+      - openflare-network
     healthcheck:
       test: ["CMD", "mc", "ready", "local"]
       interval: 10s
@@ -113,20 +130,20 @@ services:
   # ---------------------------------------------------------------------------
   minio-setup:
     image: minio/mc:latest
-    container_name: dotdo-minio-setup
+    container_name: openflare-minio-setup
     depends_on:
       minio:
         condition: service_healthy
     entrypoint: >
       /bin/sh -c "
       mc alias set myminio http://minio:9000 minioadmin minioadmin;
-      mc mb myminio/dotdo-iceberg --ignore-existing;
-      mc anonymous set public myminio/dotdo-iceberg;
+      mc mb myminio/openflare-iceberg --ignore-existing;
+      mc anonymous set public myminio/openflare-iceberg;
       echo 'MinIO bucket created successfully';
       exit 0;
       "
     networks:
-      - dotdo-network
+      - openflare-network
 
   # ---------------------------------------------------------------------------
   # Traefik - Reverse Proxy with routing
@@ -134,7 +151,7 @@ services:
   # ---------------------------------------------------------------------------
   traefik:
     image: traefik:v3.2
-    container_name: dotdo-traefik
+    container_name: openflare-traefik
     command:
       - "--api.dashboard=true"
       - "--api.insecure=true"
@@ -150,7 +167,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
-      - dotdo-network
+      - openflare-network
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.traefik.rule=Host(`traefik.localhost`)"
@@ -164,10 +181,13 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.dev
-    container_name: dotdo-app-proxy
+    container_name: openflare-app-proxy
     volumes:
       - ../..:/app
       - /app/node_modules
+      # Persistent storage for DO state
+      - openflare-do-state:/app/data/iceberg
+      - openflare-wal-data:/app/data/wal
     environment:
       - NODE_ENV=development
       - PORT=8787
@@ -175,22 +195,30 @@ services:
       - R2_ENDPOINT=http://minio:9000
       - R2_ACCESS_KEY_ID=minioadmin
       - R2_SECRET_ACCESS_KEY=minioadmin
-      - R2_BUCKET=dotdo-iceberg
+      - R2_BUCKET=openflare-iceberg
+      # OpenFlare Runtime Configuration
+      - OPENFLARE_RUNTIME_ENABLED=true
+      - OPENFLARE_CHECKPOINT_INTERVAL_MS=30000
+      - OPENFLARE_AUTO_PERSIST=true
+      - ICEBERG_ENABLED=true
+      - STORAGE_BACKEND=minio
     depends_on:
       - turso-local
       - minio
     networks:
-      - dotdo-network
+      - openflare-network
+    # Graceful shutdown
+    stop_grace_period: 30s
     labels:
       - "traefik.enable=true"
-      # Route *.dotdo.localhost to this service
-      - "traefik.http.routers.dotdo.rule=HostRegexp(`{subdomain:[a-z0-9-]+}.dotdo.localhost`)"
-      - "traefik.http.routers.dotdo.entrypoints=web"
-      - "traefik.http.services.dotdo.loadbalancer.server.port=8787"
-      # Route api.dotdo.localhost
-      - "traefik.http.routers.dotdo-api.rule=Host(`api.dotdo.localhost`)"
-      - "traefik.http.routers.dotdo-api.entrypoints=web"
-      - "traefik.http.routers.dotdo-api.service=dotdo"
+      # Route *.openflare.localhost to this service
+      - "traefik.http.routers.openflare.rule=HostRegexp(`{subdomain:[a-z0-9-]+}.openflare.localhost`)"
+      - "traefik.http.routers.openflare.entrypoints=web"
+      - "traefik.http.services.openflare.loadbalancer.server.port=8787"
+      # Route api.openflare.localhost
+      - "traefik.http.routers.openflare-api.rule=Host(`api.openflare.localhost`)"
+      - "traefik.http.routers.openflare-api.entrypoints=web"
+      - "traefik.http.routers.openflare-api.service=openflare"
     profiles:
       - full
 
@@ -198,14 +226,25 @@ services:
 # Networks
 # =============================================================================
 networks:
-  dotdo-network:
+  openflare-network:
     driver: bridge
 
 # =============================================================================
-# Volumes
+# Volumes - Persistent storage for DO state and Iceberg data
 # =============================================================================
 volumes:
+  # libSQL/Turso data
   turso-data:
     driver: local
+  # MinIO (S3-compatible) storage
   minio-data:
+    driver: local
+  # OpenFlare DO state (Iceberg format)
+  openflare-do-state:
+    driver: local
+  # OpenFlare WAL (Write-Ahead Log) for recovery
+  openflare-wal-data:
+    driver: local
+  # OpenFlare Iceberg metadata and data files
+  openflare-iceberg-data:
     driver: local

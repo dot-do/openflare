@@ -15,6 +15,8 @@
  * @module @openflare/do/iceberg
  */
 
+import { OpenFlareError, type OpenFlareErrorOptions } from '@openflare/errors';
+
 // ============================================================================
 // Error Types
 // ============================================================================
@@ -22,14 +24,10 @@
 /**
  * Base error class for Iceberg adapter errors
  */
-export class IcebergError extends Error {
-  /** Error code for programmatic handling */
-  readonly code: string;
-
-  constructor(message: string, code: string) {
-    super(message);
+export class IcebergError extends OpenFlareError {
+  constructor(message: string, code: string, options?: OpenFlareErrorOptions) {
+    super(message, code, options);
     this.name = 'IcebergError';
-    this.code = code;
   }
 }
 
@@ -37,8 +35,8 @@ export class IcebergError extends Error {
  * Error thrown when network connectivity fails
  */
 export class NetworkError extends IcebergError {
-  constructor(message: string) {
-    super(message, 'NETWORK_ERROR');
+  constructor(message: string, options?: OpenFlareErrorOptions) {
+    super(message, 'ICEBERG_NETWORK_ERROR', options);
     this.name = 'NetworkError';
   }
 }
@@ -47,8 +45,8 @@ export class NetworkError extends IcebergError {
  * Error thrown when authentication fails
  */
 export class AuthenticationError extends IcebergError {
-  constructor(message: string) {
-    super(message, 'AUTH_ERROR');
+  constructor(message: string, options?: OpenFlareErrorOptions) {
+    super(message, 'ICEBERG_AUTH_ERROR', options);
     this.name = 'AuthenticationError';
   }
 }
@@ -57,8 +55,8 @@ export class AuthenticationError extends IcebergError {
  * Error thrown when a bucket or resource is not found
  */
 export class NotFoundError extends IcebergError {
-  constructor(message: string) {
-    super(message, 'NOT_FOUND');
+  constructor(message: string, options?: OpenFlareErrorOptions) {
+    super(message, 'ICEBERG_NOT_FOUND', options);
     this.name = 'NotFoundError';
   }
 }
@@ -67,8 +65,8 @@ export class NotFoundError extends IcebergError {
  * Error thrown when data is corrupted or invalid
  */
 export class DataCorruptionError extends IcebergError {
-  constructor(message: string) {
-    super(message, 'DATA_CORRUPTION');
+  constructor(message: string, options?: OpenFlareErrorOptions) {
+    super(message, 'ICEBERG_DATA_CORRUPTION', options);
     this.name = 'DataCorruptionError';
   }
 }
@@ -77,9 +75,19 @@ export class DataCorruptionError extends IcebergError {
  * Error thrown when schema version mismatches
  */
 export class SchemaVersionError extends IcebergError {
-  constructor(message: string) {
-    super(message, 'SCHEMA_VERSION_MISMATCH');
+  constructor(message: string, options?: OpenFlareErrorOptions) {
+    super(message, 'ICEBERG_SCHEMA_VERSION', options);
     this.name = 'SchemaVersionError';
+  }
+}
+
+/**
+ * Error thrown when configuration validation fails
+ */
+export class ValidationError extends IcebergError {
+  constructor(message: string, options?: OpenFlareErrorOptions) {
+    super(message, 'ICEBERG_VALIDATION_ERROR', options);
+    this.name = 'ValidationError';
   }
 }
 
@@ -367,6 +375,7 @@ export class IcebergAdapter {
   /**
    * Create a new IcebergAdapter
    * @param config - Configuration options
+   * @throws {ValidationError} If any timeout configuration values are invalid
    */
   constructor(config: IcebergConfig) {
     this._config = config;
@@ -374,6 +383,42 @@ export class IcebergAdapter {
     this._storageKey = `${config.endpoint}:${config.bucket}`;
     this._maxRetries = config.maxRetries ?? 3;
     this._retryDelayMs = config.retryDelayMs ?? 100;
+
+    // Validate timeout configuration values
+    this.validateTimeoutConfig();
+  }
+
+  /**
+   * Validate timeout configuration values
+   * @throws {ValidationError} If any timeout values are invalid
+   * @internal
+   */
+  private validateTimeoutConfig(): void {
+    // Validate retryDelayMs
+    if (this._config.retryDelayMs !== undefined) {
+      if (typeof this._config.retryDelayMs !== 'number' || Number.isNaN(this._config.retryDelayMs)) {
+        throw new ValidationError('Invalid retryDelayMs: must be a valid number');
+      }
+      if (!Number.isFinite(this._config.retryDelayMs)) {
+        throw new ValidationError('Invalid retryDelayMs: must be positive');
+      }
+      if (this._config.retryDelayMs <= 0) {
+        throw new ValidationError('Invalid retryDelayMs: must be positive');
+      }
+    }
+
+    // Validate maxRetries
+    if (this._config.maxRetries !== undefined) {
+      if (typeof this._config.maxRetries !== 'number' || Number.isNaN(this._config.maxRetries)) {
+        throw new ValidationError('Invalid maxRetries: must be a valid number');
+      }
+      if (!Number.isInteger(this._config.maxRetries)) {
+        throw new ValidationError('Invalid maxRetries: must be an integer');
+      }
+      if (this._config.maxRetries < 0) {
+        throw new ValidationError('Invalid maxRetries: must be non-negative');
+      }
+    }
   }
 
   /**
@@ -780,8 +825,8 @@ export class IcebergStateAdapter {
 
         const rows = this.deserializeFromParquet(parquetData);
         for (const row of rows) {
-          const columns = Object.keys(row as object);
-          const values = Object.values(row as object);
+          const columns = Object.keys(row);
+          const values = Object.values(row);
           const placeholders = columns.map(() => '?').join(', ');
           this.sql.exec(
             `INSERT INTO ${tableName} (${columns.join(', ')}) VALUES (${placeholders})`,
@@ -830,9 +875,9 @@ export class IcebergStateAdapter {
    * @returns Array of row objects
    * @internal
    */
-  private deserializeFromParquet(data: ArrayBuffer): unknown[] {
+  private deserializeFromParquet(data: ArrayBuffer): Record<string, unknown>[] {
     const json = new TextDecoder().decode(data);
-    return JSON.parse(json);
+    return JSON.parse(json) as Record<string, unknown>[];
   }
 
   /**

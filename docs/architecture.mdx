@@ -5,79 +5,467 @@ description: How OpenFlare enables portable Durable Objects
 
 # Architecture
 
-All deployments use the same state persistence pattern.
+OpenFlare provides a portable runtime for Cloudflare Workers and Durable Objects. This document explains the key architectural decisions and design patterns that make portability possible.
 
-## Overview
+## System Overview
 
-```
-┌──────────────────────────────────────────────────────────────────────────┐
-│                              openflare login                              │
-│                                  │                                        │
-│                                  ▼                                        │
-│                         ┌───────────────┐                                 │
-│                         │   oauth.do    │                                 │
-│                         │  (WorkOS)     │                                 │
-│                         └───────┬───────┘                                 │
-│                                 │                                         │
-│                    JWT { org_id, tenant_id, storage_claims }              │
-│                                 │                                         │
-└─────────────────────────────────┼─────────────────────────────────────────┘
-                                  │
-                                  ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│                        Any Compute Platform                              │
-│   (Cloudflare / Docker / K8s / fly.io / Vercel / Render / Railway)      │
-│                                                                          │
-│   ┌─────────────────────────────────────────────────────────────────┐   │
-│   │  DOBase                                                          │   │
-│   │  ├── loadFromIceberg()   ←── Cold start: restore from R2        │   │
-│   │  ├── saveToIceberg()     ←── Checkpoint: persist to R2          │   │
-│   │  ├── acquireFencingToken() ←── Single-writer guarantee          │   │
-│   │  └── configureIceberg({ autoCheckpoint: true })                  │   │
-│   └─────────────────────────────────────────────────────────────────┘   │
-│                                  │                                       │
-└──────────────────────────────────┼───────────────────────────────────────┘
-                                   │
-              JWT authorizes path: r2://{bucket}/{org}/{tenant}/do/{id}/
-                                   │
-                                   ▼
-                    ┌─────────────────────────────────┐
-                    │      Cloudflare R2              │
-                    │      (Iceberg V2 Format)        │
-                    │                                 │
-                    │  • $0 egress (forever)          │
-                    │  • Parquet data files           │
-                    │  • Time-travel snapshots        │
-                    │  • Analytics-ready              │
-                    └─────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph auth["Authentication Layer"]
+        login["openflare login"]
+        oauth["oauth.do (WorkOS)"]
+        jwt["JWT with storage claims"]
+        login --> oauth --> jwt
+    end
+
+    subgraph compute["Compute Layer (Any Platform)"]
+        cf["Cloudflare Workers"]
+        docker["Docker"]
+        k8s["Kubernetes"]
+        fly["fly.io"]
+        vercel["Vercel Edge"]
+        render["Render"]
+        railway["Railway"]
+    end
+
+    subgraph runtime["OpenFlare Runtime"]
+        dobase["DOBase"]
+        load["loadFromIceberg()"]
+        save["saveToIceberg()"]
+        fence["acquireFencingToken()"]
+        dobase --> load
+        dobase --> save
+        dobase --> fence
+    end
+
+    subgraph storage["Storage Layer"]
+        r2["Cloudflare R2"]
+        iceberg["Iceberg V2 Format"]
+        parquet["Parquet Data Files"]
+        r2 --> iceberg --> parquet
+    end
+
+    jwt --> compute
+    compute --> runtime
+    runtime --> storage
 ```
 
-## How It Works
+## Architecture Decision Records
+
+The following Architecture Decision Records (ADRs) document the key decisions that shape OpenFlare's design.
+
+### ADR-001: Durable Objects as the Foundation Primitive
+
+**Status:** Accepted
+
+**Context:**
+
+Cloudflare's edge platform offers multiple primitives: Workers (stateless compute), KV (eventually consistent key-value), D1 (SQLite), R2 (object storage), Queues, and Durable Objects. We needed to choose which primitive to build upon for portable edge computing.
+
+**Decision:**
+
+Durable Objects (DOs) are the foundation primitive for OpenFlare. All other Cloudflare APIs will be implemented on top of DOs.
+
+**Rationale:**
+
+1. **Single-threaded coordination**: DOs provide exactly-once execution guarantees within a single instance. This is the hardest distributed systems problem to solve and cannot be reliably built from weaker primitives.
+
+2. **SQLite storage**: DOs include attached SQLite databases, providing ACID transactions and relational queries. KV, D1, and R2 semantics can all be implemented on top of SQLite.
+
+3. **Global singleton pattern**: Each DO instance is globally unique by ID. This enables patterns like distributed locks, counters, rate limiters, and workflow coordination.
+
+4. **Hibernation support**: DOs can sleep between requests, reducing costs while maintaining state.
+
+5. **WebSocket support**: DOs can maintain persistent WebSocket connections, enabling real-time applications.
+
+**Consequences:**
+
+- OpenFlare requires a runtime that can execute DO semantics (single-threaded, persistent state, WebSocket support)
+- Non-Cloudflare platforms need a DO emulation layer (`StatelessDOState`)
+- The learning curve is steeper than simpler stateless functions
+- All state flows through DO SQLite, simplifying the persistence model
+
+**Implementation hierarchy:**
+
+```
+Durable Objects (foundation)
+├── @openflare/kv          # Implemented via DO SQLite
+├── @openflare/d1          # Direct passthrough or DO SQLite
+├── @openflare/r2          # Proxied to R2 or S3-compatible
+├── @openflare/queues      # Implemented via DO + R2
+├── @openflare/workflows   # Implemented via DO coordination
+└── @openflare/workers     # Stateless, routes to DOs
+```
+
+---
+
+### ADR-002: Apache Iceberg V2 for State Persistence
+
+**Status:** Accepted
+
+**Context:**
+
+DO state needs to persist across platform migrations, cold starts, and disaster recovery. We needed a storage format that supports:
+- Fast point lookups (less than 200ms)
+- Analytics queries (batch processing)
+- Time travel (restore previous states)
+- Schema evolution (add fields without rewriting)
+- No vendor lock-in
+
+**Decision:**
+
+Use Apache Iceberg V2 table format with Parquet data files stored on S3-compatible object storage (R2, S3, MinIO).
+
+**Rationale:**
+
+1. **Industry standard**: Iceberg is backed by Netflix, Apple, and the Apache Foundation. It is queryable by Spark, Trino, DuckDB, Athena, and dozens of other engines.
+
+2. **Point lookup performance**: Iceberg's manifest files enable direct navigation to specific rows without full table scans. Combined with R2's low latency, we achieve 50-150ms lookups.
+
+3. **Time travel built-in**: Iceberg maintains snapshot history. Restoring to a previous state is a metadata operation, not data copying.
+
+4. **Schema evolution**: Add columns, rename fields, and evolve schemas without rewriting existing Parquet files.
+
+5. **Zero egress costs**: R2 has $0 egress, making it economically viable for large state files.
+
+**Consequences:**
+
+- State is portable across any Iceberg-compatible system
+- Analytics teams can query DO state directly with their existing tools
+- Checkpointing has network latency (mitigated by batching)
+- Requires Iceberg metadata management
+
+**Format example:**
+
+```
+r2://{bucket}/{org}/{tenant}/do/{do-id}/
+├── metadata/
+│   ├── v1.metadata.json     # Iceberg table metadata
+│   ├── v2.metadata.json
+│   └── version-hint.text    # Current metadata version
+├── data/
+│   ├── seq-1-{uuid}/
+│   │   └── *.parquet        # Data files
+│   └── seq-2-{uuid}/
+│       └── *.parquet
+└── lock                     # Fencing token
+```
+
+---
+
+### ADR-003: Write-Ahead Logging for Durability
+
+**Status:** Accepted
+
+**Context:**
+
+Iceberg checkpoints are expensive (network I/O, Parquet encoding). We cannot checkpoint after every operation. But we need durability guarantees - data loss on crash is unacceptable.
+
+**Decision:**
+
+Implement a Write-Ahead Log (WAL) that captures operations before they execute. WAL entries are flushed to R2 before operations commit. On cold start, replay the WAL then apply the latest Iceberg snapshot.
+
+**Rationale:**
+
+1. **Durability without latency**: WAL entries are small (operation + arguments). Flushing a WAL entry is faster than a full Iceberg checkpoint.
+
+2. **Exactly-once semantics**: Each WAL entry has a sequence number. Replay is idempotent.
+
+3. **Batch checkpointing**: Accumulate many operations in the WAL, then checkpoint to Iceberg periodically. Reduces write amplification.
+
+4. **Crash recovery**: On cold start: (1) load latest Iceberg snapshot, (2) replay WAL entries after that snapshot, (3) resume operation.
+
+**Consequences:**
+
+- Two-phase commit: write WAL, then execute
+- WAL storage costs (mitigated by compaction after checkpoint)
+- Cold start latency includes WAL replay time
+- Need WAL truncation after successful checkpoint
+
+**WAL format:**
+
+```typescript
+interface WALEntry {
+  sequence: bigint;           // Monotonically increasing
+  timestamp: number;          // Unix milliseconds
+  operation: 'put' | 'delete' | 'sql';
+  key?: string;               // For KV operations
+  value?: Uint8Array;         // Serialized value
+  sql?: string;               // For SQL operations
+  checksum: string;           // Integrity verification
+}
+```
+
+**Recovery flow:**
+
+```mermaid
+flowchart LR
+    A["Cold Start"] --> B["Load Iceberg Snapshot"]
+    B --> C["Read WAL from last checkpoint"]
+    C --> D["Replay WAL entries"]
+    D --> E["Ready for requests"]
+    E --> F["Periodic checkpoint"]
+    F --> G["Truncate replayed WAL"]
+```
+
+---
+
+### ADR-004: API Compatibility with Cloudflare Workers
+
+**Status:** Accepted
+
+**Context:**
+
+Developers have existing Cloudflare Workers and Durable Objects code. Rewriting for OpenFlare would create friction and prevent adoption.
+
+**Decision:**
+
+Implement the exact `DurableObjectState` and `DurableObjectStorage` interfaces from `@cloudflare/workers-types`. Code written for Cloudflare should run unchanged on OpenFlare.
+
+**Rationale:**
+
+1. **Zero migration cost**: Existing code works immediately
+2. **Documentation reuse**: Cloudflare's docs apply directly
+3. **Ecosystem compatibility**: Third-party libraries work unchanged
+4. **Future-proof**: As Cloudflare adds APIs, we add them too
+
+**Consequences:**
+
+- Must match Cloudflare semantics exactly (even quirks)
+- Version tracking: Cloudflare API versions must be tracked
+- Some Cloudflare-specific features may be difficult to emulate (e.g., Hibernation WebSocket API nuances)
+
+**Interface implementation:**
+
+```typescript
+// OpenFlare implements these interfaces exactly
+interface DurableObjectState {
+  readonly id: DurableObjectId;
+  readonly storage: DurableObjectStorage;
+  waitUntil(promise: Promise<unknown>): void;
+  blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
+}
+
+interface DurableObjectStorage {
+  get<T>(key: string): Promise<T | undefined>;
+  get<T>(keys: string[]): Promise<Map<string, T>>;
+  put<T>(key: string, value: T): Promise<void>;
+  put<T>(entries: Record<string, T>): Promise<void>;
+  delete(key: string): Promise<boolean>;
+  delete(keys: string[]): Promise<number>;
+  list<T>(options?: ListOptions): Promise<Map<string, T>>;
+  transaction<T>(closure: (txn: DurableObjectTransaction) => Promise<T>): Promise<T>;
+  // SQLite methods
+  sql: SqlStorage;
+}
+```
+
+---
+
+### ADR-005: Fencing Tokens for Distributed Consistency
+
+**Status:** Accepted
+
+**Context:**
+
+When DOs run on non-Cloudflare platforms, multiple instances might accidentally run simultaneously (container restarts, network partitions, deployment races). This violates the single-writer guarantee.
+
+**Decision:**
+
+Use fencing tokens stored in R2 to ensure single-writer semantics. Before writing state, a DO must hold a valid fencing token. Tokens have monotonically increasing sequence numbers - writes with stale tokens are rejected.
+
+**Rationale:**
+
+1. **Proven pattern**: Fencing tokens are a standard distributed systems technique (Lamport, Chubby, ZooKeeper)
+2. **Works with object storage**: R2 conditional writes enable compare-and-swap
+3. **No external coordinator**: Fencing is self-contained in R2
+
+**Consequences:**
+
+- Extra round-trip to acquire/validate token
+- Zombie instances are blocked, not killed (they will fail on next write)
+- Token acquisition can fail under contention
+
+**Fencing protocol:**
+
+```mermaid
+sequenceDiagram
+    participant DO as Durable Object
+    participant R2 as R2 Storage
+
+    DO->>R2: Read lock file
+    R2-->>DO: { token: 5, holder: "instance-a" }
+    DO->>R2: Write lock { token: 6, holder: "instance-b" } if token == 5
+    R2-->>DO: Success (token acquired)
+
+    Note over DO: Perform operations with token 6
+
+    DO->>R2: Write state with token 6
+    R2-->>DO: Success (token valid)
+```
+
+---
+
+## Storage Architecture
+
+### Layered Storage Model
+
+```mermaid
+flowchart TB
+    subgraph hot["Hot Layer (In-Memory)"]
+        sqljs["sql.js SQLite"]
+        cache["LRU Cache"]
+    end
+
+    subgraph warm["Warm Layer (WAL)"]
+        wal["Write-Ahead Log"]
+        walr2["WAL on R2"]
+    end
+
+    subgraph cold["Cold Layer (Iceberg)"]
+        iceberg["Iceberg Snapshots"]
+        parquet["Parquet Files"]
+    end
+
+    sqljs --> wal
+    wal --> walr2
+    sqljs --> iceberg
+    iceberg --> parquet
+```
+
+**Hot layer**: In-memory SQLite (sql.js on non-Cloudflare, native on Cloudflare). Sub-millisecond access.
+
+**Warm layer**: WAL entries awaiting checkpoint. Millisecond flush to R2.
+
+**Cold layer**: Iceberg snapshots. 50-150ms access, analytics-ready, time-travel enabled.
+
+### Checkpoint Strategy
+
+```typescript
+this.configureIceberg({
+  autoCheckpoint: true,
+  checkpointIntervalMs: 60000,      // Time-based: every 60s
+  minChangesBeforeCheckpoint: 10,   // Change-based: 10+ pending changes
+  maxWalSize: 1024 * 1024,          // Size-based: 1MB WAL threshold
+});
+```
+
+Checkpoints trigger when ANY condition is met. This balances durability, performance, and storage costs.
+
+---
+
+## Runtime Architecture
+
+### On Cloudflare (Native)
+
+```mermaid
+flowchart LR
+    subgraph cf["Cloudflare Edge"]
+        worker["Worker"]
+        do["Durable Object"]
+        sqlite["Native SQLite"]
+        worker --> do --> sqlite
+    end
+
+    subgraph backup["Backup/Analytics"]
+        iceberg["Iceberg on R2"]
+    end
+
+    do -.-> iceberg
+```
+
+Native SQLite is primary. Iceberg provides backup and analytics access.
+
+### On Other Platforms
+
+```mermaid
+flowchart LR
+    subgraph platform["Docker / K8s / fly.io"]
+        workerd["workerd Runtime"]
+        sdos["StatelessDOState"]
+        sqljs["sql.js (WASM)"]
+        workerd --> sdos --> sqljs
+    end
+
+    subgraph storage["Object Storage"]
+        wal["WAL on R2"]
+        iceberg["Iceberg on R2"]
+    end
+
+    sqljs --> wal
+    sqljs --> iceberg
+```
+
+`StatelessDOState` emulates Cloudflare's DO semantics using sql.js and Iceberg persistence.
+
+---
+
+## Security Model
+
+### JWT-Based Authorization
+
+```mermaid
+flowchart LR
+    A["openflare login"] --> B["oauth.do (WorkOS)"]
+    B --> C["JWT issued"]
+    C --> D["JWT stored locally"]
+    D --> E["Requests include JWT"]
+    E --> F["R2 validates path claims"]
+```
+
+JWTs contain storage path claims:
+
+```json
+{
+  "sub": "user_123",
+  "org_id": "org_456",
+  "tenant_id": "tenant_789",
+  "storage_claims": {
+    "r2_path": "r2://bucket/org_456/tenant_789/**",
+    "permissions": ["read", "write"]
+  },
+  "exp": 1735689600
+}
+```
+
+No database credentials. No connection strings. The JWT IS the authorization.
+
+---
+
+## How It Works (Step by Step)
 
 1. **`openflare login`** authenticates via WorkOS AuthKit, returns a JWT with storage claims
-2. **JWT authorizes R2 paths** — no separate credentials needed
-3. **On cold start**, `loadFromIceberg()` restores state from the latest snapshot
-4. **During execution**, `saveToIceberg()` checkpoints state (auto or manual)
-5. **Fencing tokens** ensure single-writer semantics across instances
+2. **JWT authorizes R2 paths** - no separate credentials needed
+3. **On cold start**, `loadFromIceberg()` restores state from the latest snapshot, then replays any WAL entries
+4. **During execution**, operations are logged to WAL, then executed in SQLite
+5. **Periodically**, `saveToIceberg()` checkpoints state and truncates WAL
+6. **Fencing tokens** ensure single-writer semantics across instances
 
-## Iceberg Format
+---
+
+## Iceberg Format Details
 
 All state persists as Apache Iceberg V2 snapshots:
 
 ```
 r2://{bucket}/{org}/{tenant}/do/{do-id}/
-├── snapshots/
+├── metadata/
+│   ├── v1.metadata.json        # Iceberg table metadata
+│   ├── v2.metadata.json
+│   └── version-hint.text       # Current version pointer
+├── data/
 │   ├── seq-1-{uuid}/
-│   │   ├── metadata.json        # Iceberg V2 metadata
-│   │   ├── manifests/           # Avro manifest files
-│   │   └── data/
-│   │       ├── things.parquet
-│   │       ├── relationships.parquet
-│   │       ├── actions.parquet
-│   │       └── events.parquet
-│   ├── seq-2-{uuid}/
-│   └── latest                   # Pointer to current snapshot
-└── lock                         # Fencing token for consistency
+│   │   ├── things.parquet
+│   │   ├── relationships.parquet
+│   │   ├── actions.parquet
+│   │   └── events.parquet
+│   └── seq-2-{uuid}/
+│       └── *.parquet
+├── wal/
+│   ├── 000001.wal              # WAL segments
+│   ├── 000002.wal
+│   └── checkpoint.json         # Last checkpoint sequence
+└── lock                        # Fencing token
 ```
 
 **Why Iceberg?**
@@ -87,6 +475,8 @@ r2://{bucket}/{org}/{tenant}/do/{do-id}/
 - **Time travel**: Restore to any previous snapshot
 - **Schema evolution**: Add columns without rewriting data
 - **No vendor lock-in**: Your data is portable Parquet files
+
+---
 
 ## Runtime Adapters
 
@@ -109,4 +499,24 @@ export class MyDO extends DOBase {
 }
 ```
 
-Same code, same behavior—different runtime adapter.
+Same code, same behavior - different runtime adapter.
+
+---
+
+## Performance Characteristics
+
+| Operation | Cloudflare Native | Other Platforms |
+|-----------|-------------------|-----------------|
+| Cold start | 0ms | 50-200ms (Iceberg load) |
+| SQLite read | Less than 1ms | Less than 1ms (in-memory) |
+| SQLite write | Less than 1ms | Less than 1ms + WAL flush |
+| Checkpoint | Background | 50-500ms (Iceberg write) |
+| Point lookup | Less than 1ms | 50-150ms (if not cached) |
+
+---
+
+## Further Reading
+
+- [Storage](/docs/storage) - Storage backend configuration
+- [Deployment Platforms](/docs/platforms) - Platform-specific guides
+- [Configuration](/docs/configuration) - Environment variables and options

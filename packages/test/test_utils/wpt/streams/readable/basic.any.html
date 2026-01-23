@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>ReadableStream Basic Tests</title>
+</head>
+<body>
+  <script>
+    test(() => {
+      assert_true(typeof ReadableStream === 'function');
+    }, "ReadableStream exists");
+
+    test(() => {
+      const stream = new ReadableStream();
+      assert_true(stream instanceof ReadableStream);
+    }, "ReadableStream is constructable");
+  </script>
+</body>
+</html>
