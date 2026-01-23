@@ -1,0 +1,150 @@
+---
+title: Kubernetes / Helm
+description: Production-grade Kubernetes deployment
+---
+
+# Kubernetes Deployment
+
+Production-grade Kubernetes deployment with Helm charts.
+
+## Features
+
+- Horizontal Pod Autoscaling (2-100 replicas)
+- Linkerd service mesh with mTLS
+- Consistent hash routing for DO affinity
+- Prometheus metrics + ServiceMonitor
+- Pod disruption budgets
+
+## Quick Start
+
+```bash
+openflare login
+helm install openflare ./chart \
+  --set env.WORKOS_AUTH_DOMAIN=https://auth.yourdomain.com
+```
+
+## Helm Chart Structure
+
+```
+helm/openflare/
+├── Chart.yaml
+├── values.yaml
+├── values-production.yaml
+├── values-fly.yaml
+└── templates/
+    ├── _helpers.tpl
+    ├── configmap.yaml
+    ├── deployment.yaml
+    ├── hpa.yaml
+    ├── ingress.yaml
+    ├── networkpolicy.yaml
+    ├── pdb.yaml
+    ├── secret.yaml
+    ├── service.yaml
+    ├── serviceaccount.yaml
+    └── servicemonitor.yaml
+```
+
+## values.yaml
+
+```yaml
+replicaCount: 2
+
+image:
+  repository: ghcr.io/dot-do/openflare
+  tag: latest
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8787
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+  hosts:
+    - host: openflare.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: openflare-tls
+      hosts:
+        - openflare.example.com
+
+resources:
+  limits:
+    cpu: 2
+    memory: 4Gi
+  requests:
+    cpu: 500m
+    memory: 512Mi
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 100
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+serviceMonitor:
+  enabled: true
+  interval: 30s
+
+linkerd:
+  enabled: true
+```
+
+## Consistent Hash Routing
+
+For DO affinity (routing requests to the same pod for a given DO ID):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    nginx.ingress.kubernetes.io/upstream-hash-by: "$arg_do_id"
+```
+
+## Network Policies
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openflare-network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app: openflare
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8787
+  egress:
+    - to: []  # Allow all egress for R2 access
+```
+
+## Production Deployment
+
+```bash
+helm install openflare ./chart \
+  -f values-production.yaml \
+  --set secrets.jwtToken="$(openflare token)" \
+  --namespace openflare \
+  --create-namespace
+```

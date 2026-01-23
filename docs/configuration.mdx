@@ -1,0 +1,136 @@
+---
+title: Configuration
+description: Environment variables and configuration options
+---
+
+# Configuration
+
+Configure OpenFlare via environment variables or configuration files.
+
+## Environment Variables
+
+### Required (JWT-based auth)
+
+| Variable | Description |
+|----------|-------------|
+| `WORKOS_AUTH_DOMAIN` | WorkOS AuthKit domain |
+| `JWT_TOKEN` | JWT from `openflare login` |
+
+### Optional (Bring Your Own Storage)
+
+| Variable | Description |
+|----------|-------------|
+| `R2_ENDPOINT` | S3-compatible endpoint URL |
+| `R2_ACCESS_KEY_ID` | S3 access key |
+| `R2_SECRET_ACCESS_KEY` | S3 secret key |
+| `R2_BUCKET` | Bucket name for Iceberg data |
+| `ICEBERG_CATALOG` | External Iceberg catalog URL |
+| `ICEBERG_WAREHOUSE` | Iceberg warehouse path |
+
+## CLI Configuration
+
+```bash
+# View current config
+openflare config list
+
+# Set values
+openflare config set storage.endpoint https://s3.example.com
+openflare config set storage.bucket my-bucket
+
+# Get specific value
+openflare config get storage.endpoint
+
+# Reset to defaults
+openflare config reset
+```
+
+## Configuration File
+
+OpenFlare reads from `~/.openflare/config.json`:
+
+```json
+{
+  "auth": {
+    "domain": "https://auth.yourdomain.com",
+    "jwtToken": "eyJ..."
+  },
+  "storage": {
+    "endpoint": "https://r2.cloudflarestorage.com",
+    "bucket": "openflare-data",
+    "accessKeyId": "...",
+    "secretAccessKey": "..."
+  },
+  "iceberg": {
+    "catalog": null,
+    "warehouse": null,
+    "autoCheckpoint": true,
+    "checkpointIntervalMs": 60000
+  },
+  "deploy": {
+    "defaultPlatform": "cloudflare"
+  }
+}
+```
+
+## Per-Project Configuration
+
+Create `.openflare.json` in your project root:
+
+```json
+{
+  "name": "my-project",
+  "deploy": {
+    "platform": "kubernetes",
+    "namespace": "production"
+  },
+  "iceberg": {
+    "autoCheckpoint": true,
+    "checkpointIntervalMs": 30000
+  }
+}
+```
+
+## Programmatic Configuration
+
+```typescript
+import { configureOpenFlare } from 'openflare';
+
+configureOpenFlare({
+  storage: {
+    endpoint: process.env.R2_ENDPOINT,
+    bucket: process.env.R2_BUCKET,
+  },
+  iceberg: {
+    autoCheckpoint: true,
+    checkpointIntervalMs: 60000,
+  },
+});
+```
+
+## Platform-Specific Overrides
+
+### Docker
+
+```yaml
+# docker-compose.yml
+environment:
+  - JWT_TOKEN=${JWT_TOKEN}
+  - R2_ENDPOINT=${R2_ENDPOINT:-https://r2.cloudflarestorage.com}
+```
+
+### Kubernetes
+
+```yaml
+# values.yaml
+env:
+  JWT_TOKEN:
+    secretKeyRef:
+      name: openflare-secrets
+      key: jwt-token
+```
+
+### fly.io
+
+```bash
+fly secrets set JWT_TOKEN="$(openflare token)"
+```

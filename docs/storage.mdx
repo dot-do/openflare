@@ -1,0 +1,108 @@
+---
+title: Storage
+description: Storage backends and Iceberg format
+---
+
+# Storage
+
+OpenFlare persists state as Apache Iceberg V2 snapshots.
+
+## The Simple Path (Recommended)
+
+Run `openflare login` and you're done. Your JWT authorizes writes to managed R2 storage.
+
+```bash
+openflare login     # Authenticates, stores JWT locally
+openflare deploy    # Deploys with storage already configured
+```
+
+## Bring Your Own Storage
+
+Need data residency compliance? Use your own S3-compatible storage.
+
+```bash
+# Use your own S3-compatible bucket
+openflare config set storage.endpoint https://s3.eu-west-1.amazonaws.com
+openflare config set storage.bucket my-company-openflare
+openflare config set storage.accessKeyId $AWS_ACCESS_KEY_ID
+openflare config set storage.secretAccessKey $AWS_SECRET_ACCESS_KEY
+
+# Or point to an existing Iceberg catalog
+openflare config set iceberg.catalog https://my-catalog.example.com
+openflare config set iceberg.warehouse s3://my-warehouse/
+```
+
+## Supported Storage Backends
+
+| Provider | Protocol | Best For |
+|----------|----------|----------|
+| **Cloudflare R2** (default) | S3-compatible | Zero config, $0 egress |
+| **AWS S3** | S3 | Enterprise, existing AWS |
+| **MinIO** | S3-compatible | Self-hosted, air-gapped |
+| **Tigris** | S3-compatible | fly.io native |
+| **Google Cloud Storage** | S3-compatible mode | Existing GCP |
+| **Backblaze B2** | S3-compatible | Cost-optimized |
+
+## Iceberg Format
+
+All state persists as Apache Iceberg V2 snapshots:
+
+```
+r2://{bucket}/{org}/{tenant}/do/{do-id}/
+├── snapshots/
+│   ├── seq-1-{uuid}/
+│   │   ├── metadata.json        # Iceberg V2 metadata
+│   │   ├── manifests/           # Avro manifest files
+│   │   └── data/
+│   │       ├── things.parquet
+│   │       ├── relationships.parquet
+│   │       ├── actions.parquet
+│   │       └── events.parquet
+│   ├── seq-2-{uuid}/
+│   └── latest                   # Pointer to current snapshot
+└── lock                         # Fencing token for consistency
+```
+
+## Why Iceberg?
+
+- **Point lookups**: 50-150ms via direct manifest navigation
+- **Analytics-ready**: Query with DuckDB, Spark, Trino
+- **Time travel**: Restore to any previous snapshot
+- **Schema evolution**: Add columns without rewriting data
+- **No vendor lock-in**: Portable Parquet files
+
+## Auto-Checkpoint
+
+Configure automatic checkpointing:
+
+```typescript
+this.configureIceberg({
+  autoCheckpoint: true,
+  checkpointIntervalMs: 60000,      // Every 60 seconds
+  minChangesBeforeCheckpoint: 10,   // Only if 10+ changes pending
+})
+```
+
+## Fencing Tokens
+
+Distributed deployments use fencing tokens for single-writer semantics:
+
+```typescript
+const token = await this.acquireFencingToken()
+// ... perform writes ...
+await this.releaseFencingToken(token)
+```
+
+## Migration Between Platforms
+
+Your data is portable. Moving platforms requires no data migration:
+
+```bash
+# Export current state (optional)
+openflare snapshot export --output=backup.tar.gz
+
+# Deploy to new platform
+openflare deploy --platform=railway
+
+# State automatically loads from Iceberg on first request
+```

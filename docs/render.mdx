@@ -1,0 +1,83 @@
+---
+title: Render
+description: Simple PaaS deployment with Render
+---
+
+# Render Deployment
+
+Simple PaaS deployment with automatic Git deploys.
+
+## Features
+
+- Automatic deploys from Git
+- Free tier available
+- Managed TLS
+- Zero-config deploys
+
+## Quick Start
+
+```bash
+openflare login
+# Add JWT_TOKEN to Render dashboard
+# Connect your Git repo
+```
+
+## render.yaml
+
+```yaml
+services:
+  - type: web
+    name: openflare
+    env: node
+    plan: starter
+    buildCommand: npm ci && npm run build
+    startCommand: node dist/index.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_TOKEN
+        sync: false
+```
+
+## Blueprint Deployment
+
+1. Create a `render.yaml` in your repo root
+2. Go to Render dashboard → New → Blueprint
+3. Connect your repository
+4. Add `JWT_TOKEN` secret in dashboard
+
+## Environment Variables
+
+| Variable | Description | Required |
+|----------|-------------|----------|
+| `JWT_TOKEN` | JWT from `openflare login` | Yes |
+| `NODE_ENV` | Set to `production` | Yes |
+| `R2_ENDPOINT` | Custom endpoint | No |
+
+## Service Configuration
+
+### Starter Plan
+- 512MB RAM
+- 0.5 CPU
+- Good for development
+
+### Standard Plan
+- 2GB RAM
+- 1 CPU
+- Good for production
+
+### Pro Plan
+- 4GB+ RAM
+- 2+ CPU
+- High-traffic workloads
+
+## Health Checks
+
+Render automatically checks `/health` endpoint:
+
+```typescript
+app.get('/health', (req, res) => {
+  res.status(200).json({ status: 'ok' });
+});
+```

@@ -1,0 +1,19 @@
+{
+  "title": "Documentation",
+  "pages": [
+    "index",
+    "quick-start",
+    "architecture",
+    "---Platforms---",
+    "platforms",
+    "docker",
+    "kubernetes",
+    "fly",
+    "vercel",
+    "render",
+    "railway",
+    "---Reference---",
+    "storage",
+    "configuration"
+  ]
+}

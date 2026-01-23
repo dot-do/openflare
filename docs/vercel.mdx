@@ -1,0 +1,107 @@
+---
+title: Vercel Edge
+description: Edge functions with Vercel
+---
+
+# Vercel Edge Deployment
+
+Edge functions with Iceberg state.
+
+## Features
+
+- ~500ms cold starts
+- Fencing tokens for single-writer guarantees
+- Middleware support (CORS, auth, rate limiting)
+- Path and header-based DO routing
+
+## Quick Start
+
+```bash
+openflare login
+vercel env add JWT_TOKEN
+vercel deploy
+```
+
+## Project Structure
+
+```
+├── api/
+│   └── do/
+│       └── [id].ts      # DO endpoint
+├── lib/
+│   └── do-adapter.ts    # OpenFlare adapter
+├── vercel.json
+└── package.json
+```
+
+## vercel.json
+
+```json
+{
+  "functions": {
+    "api/do/**/*.ts": {
+      "runtime": "edge"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/do/:id/:path*",
+      "destination": "/api/do/:id"
+    }
+  ]
+}
+```
+
+## DO Adapter
+
+```typescript
+// lib/do-adapter.ts
+import { StatelessDOState } from 'openflare/runtime';
+
+export async function handleDORequest(
+  request: Request,
+  doId: string,
+  DOClass: typeof DurableObject
+): Promise<Response> {
+  // Initialize stateless state with Iceberg persistence
+  const state = await StatelessDOState.create(doId, {
+    jwtToken: process.env.JWT_TOKEN,
+  });
+
+  // Create DO instance
+  const instance = new DOClass(state, {});
+
+  // Handle request
+  return instance.fetch(request);
+}
+```
+
+## API Route
+
+```typescript
+// api/do/[id].ts
+import { handleDORequest } from '../../lib/do-adapter';
+import { MyDO } from '../../src/my-do';
+
+export const config = { runtime: 'edge' };
+
+export default async function handler(request: Request) {
+  const url = new URL(request.url);
+  const id = url.pathname.split('/')[2];
+
+  return handleDORequest(request, id, MyDO);
+}
+```
+
+## Environment Variables
+
+Add via Vercel dashboard or CLI:
+
+```bash
+vercel env add JWT_TOKEN production
+```
+
+| Variable | Description |
+|----------|-------------|
+| `JWT_TOKEN` | JWT from `openflare login` |
+| `R2_ENDPOINT` | Custom R2 endpoint (optional) |

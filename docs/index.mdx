@@ -1,0 +1,46 @@
+---
+title: Introduction
+description: Run Cloudflare Workers and Durable Objects on any infrastructure
+---
+
+# OpenFlare
+
+**One codebase. Any platform. Zero vendor lock-in.**
+
+OpenFlare enables you to run your Cloudflare Workers and Durable Objects on any infrastructure—Docker, Kubernetes, fly.io, Vercel, Render, Railway, or native Cloudflare.
+
+```bash
+openflare login                    # Get JWT from oauth.do
+openflare deploy --platform=fly    # Ship to fly.io
+openflare deploy --platform=render # Ship to Render
+openflare deploy --platform=k8s    # Ship to Kubernetes
+```
+
+## The Problem We Solve
+
+Traditional multi-platform deployment requires:
+
+- Separate database credentials per environment
+- Different state management patterns per platform
+- Complex migration scripts between providers
+- Vendor lock-in through proprietary storage
+
+**OpenFlare's approach:** Your JWT authorizes R2 storage access. No database credentials. No connection strings. No vendor lock-in. The same DO class works everywhere.
+
+## Quick Comparison
+
+| Platform | Cold Start | State | Best For |
+|----------|------------|-------|----------|
+| **Cloudflare Workers** | 0ms | Native SQLite + Iceberg backup | Production (native) |
+| **Docker** | N/A | Iceberg on R2/MinIO | Self-hosted, dev |
+| **Kubernetes** | ~1s | Iceberg on R2/S3 | Enterprise, hybrid |
+| **fly.io** | ~300ms | Iceberg on R2 | Global edge, cost-effective |
+| **Vercel Edge** | ~500ms | Iceberg on R2 | Jamstack, existing Vercel |
+| **Render** | ~500ms | Iceberg on R2 | Simple PaaS deployment |
+| **Railway** | ~500ms | Iceberg on R2 | Developer-friendly PaaS |
+
+## Getting Started
+
+1. [Quick Start](/docs/quick-start) - Get running in 5 minutes
+2. [Deployment Platforms](/docs/platforms) - Choose your platform
+3. [Architecture](/docs/architecture) - Understand how it works

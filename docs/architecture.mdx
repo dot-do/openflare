@@ -1,0 +1,112 @@
+---
+title: Architecture
+description: How OpenFlare enables portable Durable Objects
+---
+
+# Architecture
+
+All deployments use the same state persistence pattern.
+
+## Overview
+
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│                              openflare login                              │
+│                                  │                                        │
+│                                  ▼                                        │
+│                         ┌───────────────┐                                 │
+│                         │   oauth.do    │                                 │
+│                         │  (WorkOS)     │                                 │
+│                         └───────┬───────┘                                 │
+│                                 │                                         │
+│                    JWT { org_id, tenant_id, storage_claims }              │
+│                                 │                                         │
+└─────────────────────────────────┼─────────────────────────────────────────┘
+                                  │
+                                  ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                        Any Compute Platform                              │
+│   (Cloudflare / Docker / K8s / fly.io / Vercel / Render / Railway)      │
+│                                                                          │
+│   ┌─────────────────────────────────────────────────────────────────┐   │
+│   │  DOBase                                                          │   │
+│   │  ├── loadFromIceberg()   ←── Cold start: restore from R2        │   │
+│   │  ├── saveToIceberg()     ←── Checkpoint: persist to R2          │   │
+│   │  ├── acquireFencingToken() ←── Single-writer guarantee          │   │
+│   │  └── configureIceberg({ autoCheckpoint: true })                  │   │
+│   └─────────────────────────────────────────────────────────────────┘   │
+│                                  │                                       │
+└──────────────────────────────────┼───────────────────────────────────────┘
+                                   │
+              JWT authorizes path: r2://{bucket}/{org}/{tenant}/do/{id}/
+                                   │
+                                   ▼
+                    ┌─────────────────────────────────┐
+                    │      Cloudflare R2              │
+                    │      (Iceberg V2 Format)        │
+                    │                                 │
+                    │  • $0 egress (forever)          │
+                    │  • Parquet data files           │
+                    │  • Time-travel snapshots        │
+                    │  • Analytics-ready              │
+                    └─────────────────────────────────┘
+```
+
+## How It Works
+
+1. **`openflare login`** authenticates via WorkOS AuthKit, returns a JWT with storage claims
+2. **JWT authorizes R2 paths** — no separate credentials needed
+3. **On cold start**, `loadFromIceberg()` restores state from the latest snapshot
+4. **During execution**, `saveToIceberg()` checkpoints state (auto or manual)
+5. **Fencing tokens** ensure single-writer semantics across instances
+
+## Iceberg Format
+
+All state persists as Apache Iceberg V2 snapshots:
+
+```
+r2://{bucket}/{org}/{tenant}/do/{do-id}/
+├── snapshots/
+│   ├── seq-1-{uuid}/
+│   │   ├── metadata.json        # Iceberg V2 metadata
+│   │   ├── manifests/           # Avro manifest files
+│   │   └── data/
+│   │       ├── things.parquet
+│   │       ├── relationships.parquet
+│   │       ├── actions.parquet
+│   │       └── events.parquet
+│   ├── seq-2-{uuid}/
+│   └── latest                   # Pointer to current snapshot
+└── lock                         # Fencing token for consistency
+```
+
+**Why Iceberg?**
+
+- **Point lookups**: 50-150ms via direct manifest navigation
+- **Analytics-ready**: Query with DuckDB, Spark, Trino, or any Iceberg-compatible engine
+- **Time travel**: Restore to any previous snapshot
+- **Schema evolution**: Add columns without rewriting data
+- **No vendor lock-in**: Your data is portable Parquet files
+
+## Runtime Adapters
+
+### Cloudflare (Native)
+
+Uses native Durable Objects with attached SQLite. Iceberg snapshots provide backup and analytics access.
+
+### Other Platforms
+
+`StatelessDOState` implements the `DurableObjectState` interface using in-memory SQLite (sql.js) with Iceberg persistence:
+
+```typescript
+// Your DO code works unchanged
+export class MyDO extends DOBase {
+  async fetch(request: Request) {
+    // SQLite operations work normally
+    await this.things.create({ id: '1', type: 'Widget' })
+    return new Response('OK')
+  }
+}
+```
+
+Same code, same behavior—different runtime adapter.

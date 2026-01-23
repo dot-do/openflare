@@ -1,0 +1,71 @@
+---
+title: Quick Start
+description: Get OpenFlare running in minutes
+---
+
+# Quick Start
+
+Get your Durable Objects running on any platform.
+
+## Prerequisites
+
+- Node.js 18+
+- A Cloudflare account (for native deployment) or Docker (for self-hosted)
+
+## Installation
+
+```bash
+npm install -g openflare
+```
+
+## Authentication
+
+```bash
+openflare login
+```
+
+This authenticates via WorkOS AuthKit and stores your JWT locally. The JWT authorizes writes to managed R2 storage—no separate credentials needed.
+
+## Deploy to Your Platform
+
+### Cloudflare (Native)
+
+```bash
+openflare deploy
+```
+
+### Docker (Self-Hosted)
+
+```bash
+openflare deploy --platform=docker
+docker-compose up
+```
+
+### Kubernetes
+
+```bash
+openflare deploy --platform=k8s
+helm install openflare ./chart
+```
+
+### fly.io
+
+```bash
+openflare deploy --platform=fly
+fly deploy
+```
+
+### Vercel Edge
+
+```bash
+openflare deploy --platform=vercel
+vercel deploy
+```
+
+## What Just Happened?
+
+1. Your DO code was packaged for the target platform
+2. Your JWT was configured for R2 storage access
+3. The runtime adapter was included for non-Cloudflare platforms
+
+Your Durable Object code runs unchanged across all platforms. State persists to Iceberg snapshots on R2—the same data regardless of where you deploy.
